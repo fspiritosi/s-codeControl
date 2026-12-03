@@ -10,6 +10,7 @@ import {
   PURCHASE_INVOICE_ATTACHMENT_MAX_BYTES,
 } from '@/modules/purchasing/shared/validators';
 import { isCreditNoteVoucherType, CREDIT_NOTE_VOUCHER_TYPES } from '@/modules/purchasing/shared/types';
+import { getVoucherTypeSupplierError, isVatFreeVoucherType } from '@/shared/lib/purchase-voucher-rules';
 import { recalcInvoicingStatusMany } from '@/modules/purchasing/shared/recalc-invoicing-status';
 import {
   recalcPurchaseInvoiceStatus,
@@ -150,6 +151,15 @@ export async function createPurchaseInvoice(data: {
   try {
     const fullNumber = `${data.point_of_sale.padStart(5, '0')}-${data.number.padStart(8, '0')}`;
 
+    // La letra del comprobante depende de la condición fiscal del proveedor (TKT-887).
+    const supplier = await prisma.suppliers.findFirst({
+      where: { id: data.supplier_id, company_id: companyId },
+      select: { tax_condition: true },
+    });
+    if (!supplier) return { data: null, error: 'Proveedor no encontrado' };
+    const voucherTypeError = getVoucherTypeSupplierError(data.voucher_type, supplier.tax_condition);
+    if (voucherTypeError) return { data: null, error: voucherTypeError };
+
     // Paso 1: calcular líneas con descuento por línea
     const lines = data.lines.map((line) => {
       const subtotalBruto = line.quantity * line.unit_cost;
@@ -162,13 +172,15 @@ export async function createPurchaseInvoice(data: {
             ? discountValue
             : 0;
       const subtotal = r3(subtotalBruto - lineDiscount);
-      const vatAmount = r3(subtotal * (line.vat_rate / 100));
+      // Los comprobantes C no discriminan IVA (TKT-887).
+      const vatRate = isVatFreeVoucherType(data.voucher_type) ? 0 : line.vat_rate;
+      const vatAmount = r3(subtotal * (vatRate / 100));
       return {
         product_id: line.product_id || null,
         description: line.description,
         quantity: line.quantity,
         unit_cost: line.unit_cost,
-        vat_rate: line.vat_rate,
+        vat_rate: vatRate,
         discount_type: discountType as any,
         discount_value: discountType ? discountValue : null,
         discount_amount: r3(lineDiscount),
@@ -594,6 +606,7 @@ export async function updatePurchaseInvoice(
         voucher_type: true,
         original_invoice_id: true,
         purchase_order_id: true,
+        supplier: { select: { tax_condition: true } },
         lines: { select: { purchase_order_line: { select: { order_id: true } } } },
       },
     });
@@ -613,6 +626,14 @@ export async function updatePurchaseInvoice(
 
     const fullNumber = `${data.point_of_sale.padStart(5, '0')}-${data.number.padStart(8, '0')}`;
 
+    // La letra debe corresponder a la condición fiscal del proveedor (TKT-887).
+    // Solo se controla si el tipo cambia: las facturas cargadas antes de la
+    // regla tienen que poder seguir editándose sin tocar el tipo.
+    if (data.voucher_type !== existing.voucher_type) {
+      const voucherTypeError = getVoucherTypeSupplierError(data.voucher_type, existing.supplier.tax_condition);
+      if (voucherTypeError) return { data: null, error: voucherTypeError };
+    }
+
     // Calcular líneas (misma lógica que createPurchaseInvoice)
     const lines = data.lines.map((line) => {
       const subtotalBruto = line.quantity * line.unit_cost;
@@ -625,13 +646,15 @@ export async function updatePurchaseInvoice(
             ? discountValue
             : 0;
       const subtotal = r3(subtotalBruto - lineDiscount);
-      const vatAmount = r3(subtotal * (line.vat_rate / 100));
+      // Los comprobantes C no discriminan IVA (TKT-887).
+      const vatRate = isVatFreeVoucherType(data.voucher_type) ? 0 : line.vat_rate;
+      const vatAmount = r3(subtotal * (vatRate / 100));
       return {
         product_id: line.product_id || null,
         description: line.description,
         quantity: line.quantity,
         unit_cost: line.unit_cost,
-        vat_rate: line.vat_rate,
+        vat_rate: vatRate,
         discount_type: discountType as any,
         discount_value: discountType ? discountValue : null,
         discount_amount: r3(lineDiscount),
