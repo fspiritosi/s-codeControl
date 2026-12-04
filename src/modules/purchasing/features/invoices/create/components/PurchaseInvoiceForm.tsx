@@ -10,6 +10,12 @@ import {
 } from '@/modules/purchasing/shared/validators';
 import { VOUCHER_TYPE_LABELS } from '@/modules/purchasing/shared/types';
 import {
+  coerceVoucherTypeForSupplier,
+  getVoucherTypeSupplierError,
+  isVatFreeVoucherType,
+  isVoucherTypeAllowedForSupplier,
+} from '@/shared/lib/purchase-voucher-rules';
+import {
   createPurchaseInvoice,
   updatePurchaseInvoice,
   preparePurchaseInvoiceAttachmentUpload,
@@ -108,7 +114,7 @@ export type InvoiceInitialData = {
 };
 
 interface Props {
-  suppliers: { id: string; code: string; business_name: string; tax_id?: string | null }[];
+  suppliers: { id: string; code: string; business_name: string; tax_id?: string | null; tax_condition?: string | null }[];
   products: { id: string; code: string; name: string; cost_price: number; vat_rate: number }[];
   perceptionTypes: PerceptionTypeOpt[];
   initialData?: InvoiceInitialData;
@@ -200,6 +206,56 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
   const isCreditNote = ['NOTA_CREDITO_A', 'NOTA_CREDITO_B', 'NOTA_CREDITO_C'].includes(
     watchedVoucherType as string
   );
+  // --- TKT-887: letra del comprobante según la condición fiscal del proveedor ---
+  const supplierTaxCondition = suppliers.find((s) => s.id === watchedSupplier)?.tax_condition ?? null;
+  // En edición, el tipo con el que ya estaba guardada la factura sigue siendo
+  // válido aunque sea anterior a la regla.
+  const isLegacyVoucherType = isEditMode && watchedVoucherType === initialData?.voucher_type;
+  const voucherTypeError = isLegacyVoucherType
+    ? null
+    : getVoucherTypeSupplierError(watchedVoucherType as string, supplierTaxCondition);
+  const voucherTypeOptions = useMemo(
+    () =>
+      Object.entries(VOUCHER_TYPE_LABELS).filter(
+        ([type]) =>
+          isVoucherTypeAllowedForSupplier(type, supplierTaxCondition) ||
+          // El valor actual siempre se lista para que el select no quede vacío.
+          type === watchedVoucherType
+      ),
+    [supplierTaxCondition, watchedVoucherType]
+  );
+
+  // Al elegir proveedor se acomoda la letra, salvo que el tipo ya venga cargado
+  // a mano o por la lectura AI: ahí se avisa en vez de cambiarlo en silencio.
+  const voucherTypeTouchedRef = useRef(false);
+  useEffect(() => {
+    if (isEditMode || !supplierTaxCondition) return;
+    if (voucherTypeTouchedRef.current) return;
+    const current = form.getValues('voucher_type') as string;
+    const next = coerceVoucherTypeForSupplier(current, supplierTaxCondition);
+    if (next !== current) form.setValue('voucher_type', next as FormValues['voucher_type']);
+  }, [supplierTaxCondition]);
+
+  // Los comprobantes C no discriminan IVA: las líneas quedan en 0 %.
+  const isVatFree = isVatFreeVoucherType(watchedVoucherType as string);
+  const wasVatFreeRef = useRef(isVatFree);
+  useEffect(() => {
+    const lines = (form.getValues('lines') as LineField[]) || [];
+    if (isVatFree) {
+      lines.forEach((l, index) => {
+        if (Number(l.vat_rate) !== 0) form.setValue(`lines.${index}.vat_rate`, 0, { shouldDirty: true });
+      });
+    } else if (wasVatFreeRef.current) {
+      // Al salir de un comprobante C se repone la alícuota del producto (o 21 %).
+      lines.forEach((l, index) => {
+        const product = localProducts.find((p) => p.id === l.product_id);
+        form.setValue(`lines.${index}.vat_rate`, product?.vat_rate ?? 21, { shouldDirty: true });
+      });
+    }
+    wasVatFreeRef.current = isVatFree;
+    // `watchedLines` cubre las líneas que se agregan después (manuales, de OC o AI).
+  }, [isVatFree, watchedLines]);
+
   const [creditNoteInvoices, setCreditNoteInvoices] = useState<
     { id: string; full_number: string; voucher_type: string; total: number }[]
   >([]);
@@ -507,6 +563,7 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
       if (key === 'lines') return; // se trata aparte con replace()
       const value = values[key];
       if (value === undefined) return;
+      if (key === 'voucher_type') voucherTypeTouchedRef.current = true;
       form.setValue(key, value as any, { shouldValidate: true, shouldDirty: true });
       filled.add(key as string);
     });
@@ -565,7 +622,13 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
   const handleSupplierCreated = (supplier: QuickCreatedSupplier) => {
     setSuppliers((prev) => [
       ...prev,
-      { id: supplier.id, code: supplier.code, business_name: supplier.business_name, tax_id: supplier.tax_id },
+      {
+        id: supplier.id,
+        code: supplier.code,
+        business_name: supplier.business_name,
+        tax_id: supplier.tax_id,
+        tax_condition: supplier.tax_condition,
+      },
     ]);
     form.setValue('supplier_id', supplier.id, { shouldValidate: true, shouldDirty: true });
     // Ya no es un campo de baja confianza, y quedó "extraído"/resuelto.
@@ -579,6 +642,10 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
   };
 
   const onSubmit = async (values: FormValues) => {
+    if (voucherTypeError) {
+      toast.error(voucherTypeError);
+      return;
+    }
     if (needsOrderRate && !(Number(values.order_exchange_rate) > 1)) {
       toast.error('Ingresá el tipo de cambio de la factura para convertir la OC en dólares');
       return;
@@ -588,7 +655,7 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
       description: l.description,
       quantity: l.quantity,
       unit_cost: l.unit_cost,
-      vat_rate: l.vat_rate,
+      vat_rate: isVatFree ? 0 : l.vat_rate,
       discount_type: l.discount_type || undefined,
       discount_value: l.discount_value != null ? l.discount_value : undefined,
       purchase_order_line_id: l.purchase_order_line_id || undefined,
@@ -762,10 +829,12 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
             )} />
             <FormField control={form.control} name="voucher_type" render={({ field }) => (
               <FormItem><FormLabel className="flex items-center">Tipo *<FieldStatusBadge status={fieldStatus('voucher_type')} /></FormLabel>
-                <Select onValueChange={field.onChange} value={field.value}>
+                <Select onValueChange={(v) => { voucherTypeTouchedRef.current = true; field.onChange(v); }} value={field.value}>
                   <FormControl><SelectTrigger><SelectValue /></SelectTrigger></FormControl>
-                  <SelectContent>{Object.entries(VOUCHER_TYPE_LABELS).map(([v, l]) => <SelectItem key={v} value={v}>{l}</SelectItem>)}</SelectContent>
-                </Select><FormMessage /></FormItem>
+                  <SelectContent>{voucherTypeOptions.map(([v, l]) => <SelectItem key={v} value={v}>{l}</SelectItem>)}</SelectContent>
+                </Select>
+                {voucherTypeError && <p className="text-xs font-medium text-destructive">{voucherTypeError}</p>}
+                <FormMessage /></FormItem>
             )} />
             {isCreditNote && (
               <FormField control={form.control} name="original_invoice_id" render={({ field }) => (
@@ -967,7 +1036,18 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
                       <TableCell><Input className="h-8 text-sm" {...form.register(`lines.${index}.description`)} /></TableCell>
                       <TableCell><Input className="h-8 text-sm" type="number" step="0.001" min="0.001" {...form.register(`lines.${index}.quantity`, { valueAsNumber: true })} /></TableCell>
                       <TableCell><Input className="h-8 text-sm" type="number" step="0.001" {...form.register(`lines.${index}.unit_cost`, { valueAsNumber: true })} /></TableCell>
-                      <TableCell><Input className="h-8 text-sm" type="number" step="0.5" {...form.register(`lines.${index}.vat_rate`, { valueAsNumber: true })} /></TableCell>
+                      <TableCell>
+                        {/* readOnly y no disabled: react-hook-form descarta el valor de los inputs deshabilitados */}
+                        <Input
+                          className={`h-8 text-sm ${isVatFree ? 'bg-muted text-muted-foreground' : ''}`}
+                          type="number"
+                          step="0.5"
+                          readOnly={isVatFree}
+                          tabIndex={isVatFree ? -1 : undefined}
+                          title={isVatFree ? 'Los comprobantes C no discriminan IVA' : undefined}
+                          {...form.register(`lines.${index}.vat_rate`, { valueAsNumber: true })}
+                        />
+                      </TableCell>
                       <TableCell>
                         <Select
                           value={dType || '_none'}

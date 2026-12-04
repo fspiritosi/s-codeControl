@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { z } from 'zod';
+import { SELECTABLE_SUPPLIER_TAX_CONDITIONS } from '@/shared/lib/purchase-voucher-rules';
 import { createSupplier } from '@/modules/suppliers/features/list/actions.server';
 import { Button } from '@/shared/components/ui/button';
 import {
@@ -28,13 +29,7 @@ const cuitRegex = /^\d{2}-?\d{8}-?\d{1}$/;
 const quickSupplierSchema = z.object({
   business_name: z.string().min(1, 'La razón social es requerida').max(200),
   tax_id: z.string().regex(cuitRegex, 'CUIT inválido (formato: XX-XXXXXXXX-X)'),
-  tax_condition: z.enum([
-    'RESPONSABLE_INSCRIPTO',
-    'MONOTRIBUTISTA',
-    'EXENTO',
-    'NO_RESPONSABLE',
-    'CONSUMIDOR_FINAL',
-  ]),
+  tax_condition: z.enum(SELECTABLE_SUPPLIER_TAX_CONDITIONS),
 });
 
 type TaxCondition = z.infer<typeof quickSupplierSchema>['tax_condition'];
@@ -42,9 +37,7 @@ type TaxCondition = z.infer<typeof quickSupplierSchema>['tax_condition'];
 const TAX_CONDITION_LABELS: Record<TaxCondition, string> = {
   RESPONSABLE_INSCRIPTO: 'Responsable Inscripto',
   MONOTRIBUTISTA: 'Monotributista',
-  EXENTO: 'Exento',
   NO_RESPONSABLE: 'No Responsable',
-  CONSUMIDOR_FINAL: 'Consumidor Final',
 };
 
 export interface QuickCreatedSupplier {
@@ -52,6 +45,7 @@ export interface QuickCreatedSupplier {
   code: string;
   business_name: string;
   tax_id: string | null;
+  tax_condition: string;
 }
 
 interface Props {
@@ -132,6 +126,7 @@ export default function QuickCreateSupplierModal({
         code: result.data.code,
         business_name: result.data.business_name,
         tax_id: result.data.tax_id ?? null,
+        tax_condition: result.data.tax_condition ?? parsed.data.tax_condition,
       });
       onOpenChange(false);
     } catch {

@@ -327,7 +327,7 @@ export async function getSuppliersByCompany() {
 
   return prisma.suppliers.findMany({
     where: { company_id: companyId, status: 'ACTIVE' },
-    select: { id: true, code: true, business_name: true, tax_id: true },
+    select: { id: true, code: true, business_name: true, tax_id: true, tax_condition: true },
     orderBy: { business_name: 'asc' },
   });
 }
