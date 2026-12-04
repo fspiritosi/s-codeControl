@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { invoiceAmountInOrderCurrency, invoiceNeedsOrderRate, resolveInvoiceOrderRates } from './currency-conversion';
+import {
+  effectiveRate,
+  invoiceAmountInOrderCurrency,
+  invoiceNeedsOrderRate,
+  resolveInvoiceOrderRates,
+  sumInOrderCurrency,
+} from './currency-conversion';
 
 describe('invoiceNeedsOrderRate', () => {
   it('pide TC solo para una factura en pesos de una OC en moneda extranjera', () => {
@@ -57,5 +63,47 @@ describe('invoiceAmountInOrderCurrency', () => {
       { currency: 'USD', exchange_rate: 1150 }
     );
     expect(amount).toBe(25_026.51);
+  });
+});
+
+describe('effectiveRate', () => {
+  const order = { currency: 'ARS', exchange_rate: 1400 };
+
+  it('no convierte cuando la línea y la orden comparten moneda', () => {
+    expect(effectiveRate({ currency: 'ARS', exchange_rate: 1, rate_override: 1500 }, order)).toBe(1);
+  });
+
+  it('usa el TC de la orden cuando la línea no trae uno propio', () => {
+    expect(effectiveRate({ currency: 'USD', exchange_rate: 1200 }, order)).toBe(1400);
+    expect(effectiveRate({ currency: 'USD', exchange_rate: 1200, rate_override: null }, order)).toBe(1400);
+  });
+
+  it('el TC propio de la línea le gana al de la orden', () => {
+    expect(effectiveRate({ currency: 'USD', exchange_rate: 1200, rate_override: 1350 }, order)).toBe(1350);
+  });
+
+  it('sin TC de la orden ni de la línea cae al de la factura (OP viejas)', () => {
+    expect(effectiveRate({ currency: 'USD', exchange_rate: 1200 }, { currency: 'ARS', exchange_rate: 1 })).toBe(1200);
+  });
+
+  it('el TC propio alcanza aunque la orden no traiga uno', () => {
+    expect(
+      effectiveRate({ currency: 'USD', exchange_rate: 1200, rate_override: 1350 }, { currency: 'ARS', exchange_rate: 1 })
+    ).toBe(1350);
+  });
+});
+
+describe('sumInOrderCurrency', () => {
+  it('convierte cada factura con su propio TC y el resto con el de la orden', () => {
+    const total = sumInOrderCurrency(
+      [
+        { amount: 100, currency: 'USD', exchange_rate: 1200, rate_override: 1300 },
+        { amount: 100, currency: 'USD', exchange_rate: 1200, rate_override: 1350 },
+        { amount: 100, currency: 'USD', exchange_rate: 1200 },
+        { amount: 500, currency: 'ARS', exchange_rate: 1 },
+      ],
+      { currency: 'ARS', exchange_rate: 1400 }
+    );
+    expect(total).toBe(130000 + 135000 + 140000 + 500);
   });
 });

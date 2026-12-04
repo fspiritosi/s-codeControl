@@ -636,7 +636,10 @@ export async function createPaymentOrder(data: PaymentOrderFormData) {
     const itemsWithConversion = parsed.data.items.map((i) => {
       const amount = parseFloat(i.amount);
       const itemCurrency = i.currency ?? 'ARS';
-      const rate = effectiveRate({ currency: itemCurrency, exchange_rate: i.exchange_rate ?? 1 }, orderRef);
+      const rate = effectiveRate(
+        { currency: itemCurrency, exchange_rate: i.exchange_rate ?? 1, rate_override: i.rate_override ?? null },
+        orderRef
+      );
       return {
         ...i,
         amount,
@@ -819,7 +822,10 @@ export async function updatePaymentOrder(id: string, data: PaymentOrderFormData)
     const itemsWithConversion = parsed.data.items.map((i) => {
       const amount = parseFloat(i.amount);
       const itemCurrency = i.currency ?? 'ARS';
-      const rate = effectiveRate({ currency: itemCurrency, exchange_rate: i.exchange_rate ?? 1 }, orderRef);
+      const rate = effectiveRate(
+        { currency: itemCurrency, exchange_rate: i.exchange_rate ?? 1, rate_override: i.rate_override ?? null },
+        orderRef
+      );
       return {
         ...i,
         amount,
