@@ -66,9 +66,12 @@ export function isValidExchangeRate(rate: unknown): rate is number {
  * Tipo de cambio que hay que aplicarle realmente a un ítem.
  *
  * Una factura en dólares se puede pagar en pesos al tipo de cambio del día del
- * pago, no al de la factura: ese TC lo carga la orden. Los casos:
+ * pago, no al de la factura: ese TC lo carga la orden. Y como cada factura puede
+ * haberse pactado a un TC distinto, la línea puede traer el suyo
+ * (`rate_override`), que le gana al de la orden. Los casos, en orden:
  *
  *   ítem y orden en la misma moneda          -> 1 (no se convierte)
+ *   la línea trae su propio TC               -> el de la línea
  *   monedas distintas, la orden trae TC      -> el de la orden (día del pago)
  *   monedas distintas, la orden no trae TC   -> el de la factura
  *
@@ -76,10 +79,13 @@ export function isValidExchangeRate(rate: unknown): rate is number {
  * TC 1 y se convirtieron con el de la factura, y así tienen que seguir.
  */
 export function effectiveRate(
-  item: { currency: string; exchange_rate: number },
+  item: { currency: string; exchange_rate: number; rate_override?: number | null },
   order: { currency: string; exchange_rate: number }
 ): number {
   if (item.currency === order.currency) return 1;
+  if (isValidExchangeRate(item.rate_override) && item.rate_override > 1) {
+    return item.rate_override;
+  }
   if (isValidExchangeRate(order.exchange_rate) && order.exchange_rate > 1) {
     return order.exchange_rate;
   }
@@ -102,7 +108,7 @@ export function needsExchangeRate(itemCurrency: string, orderCurrency: string): 
  * Es la única suma válida: sumar `amount` mezclaría monedas.
  */
 export function sumInOrderCurrency(
-  items: Array<{ amount: number; currency: string; exchange_rate: number }>,
+  items: Array<{ amount: number; currency: string; exchange_rate: number; rate_override?: number | null }>,
   order: { currency: string; exchange_rate: number }
 ): number {
   return round2(
