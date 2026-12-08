@@ -254,13 +254,6 @@ export async function getPaymentOrderById(id: string) {
   });
 
   if (!order) return null;
-
-  // NC asociadas a cada factura de la orden: el formulario las necesita para
-  // reconstruir sobre qué importe se aplicó el descuento.
-  const creditByInvoice = await getCreditNoteAmountsByInvoice(
-    order.items.map((i) => i.invoice_id).filter((id): id is string => !!id)
-  );
-
   return {
     ...order,
     // Decimal -> number para poder pasarlo a componentes cliente.
@@ -275,7 +268,6 @@ export async function getPaymentOrderById(id: string) {
       exchange_rate: Number(i.exchange_rate),
       amount_in_order_currency: Number(i.amount_in_order_currency),
       discount_pct: Number(i.discount_pct),
-      invoice_credit_notes_amount: i.invoice_id ? (creditByInvoice.get(i.invoice_id) ?? 0) : 0,
       invoice: i.invoice ? { ...i.invoice, total: Number(i.invoice.total) } : null,
       expense: i.expense ? { ...i.expense, amount: Number(i.expense.amount) } : null,
     })),
@@ -440,9 +432,6 @@ export async function getPendingPurchaseInvoices(supplierId: string) {
         vat_amount: Number(inv.vat_amount),
         total,
         already_paid: Math.round(alreadyPaid * 100) / 100,
-        // NC asociadas a la factura. Ya están descontadas de `remaining`, pero el
-        // descuento de la OP se calcula sobre el importe de la factura sin ellas.
-        credit_notes_amount: Math.round(credit * 100) / 100,
         remaining,
         // total, already_paid y remaining están en esta moneda, no en la de la OP.
         currency: inv.currency ?? 'ARS',
