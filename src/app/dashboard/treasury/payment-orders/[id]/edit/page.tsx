@@ -36,6 +36,7 @@ export default async function EditPaymentOrderPage({
       currency: i.currency,
       exchange_rate: i.exchange_rate,
       discount_pct: i.discount_pct,
+      credit_notes_amount: i.invoice_credit_notes_amount,
       is_on_account: i.is_on_account,
     })),
     payments: order.payments.map((p) => ({
