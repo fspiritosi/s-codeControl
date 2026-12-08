@@ -99,7 +99,9 @@ const styles = StyleSheet.create({
   },
   signatureCell: { height: 28, justifyContent: 'center', alignItems: 'center' },
   signatureImg: { height: 24, objectFit: 'contain' },
-  instructorSignature: { height: 32, objectFit: 'contain', marginBottom: 2 },
+  // La firma del capacitador sale en el encabezado, que se repite en cada hoja:
+  // más alta haría entrar menos empleados por página (TKT-900).
+  instructorSignature: { height: 40, maxWidth: '100%', objectFit: 'contain', marginBottom: 2 },
   footNote: { marginTop: 10, fontSize: 7, color: '#444' },
   pageNumber: { position: 'absolute', bottom: 12, right: 28, fontSize: 8, color: '#444' },
 });

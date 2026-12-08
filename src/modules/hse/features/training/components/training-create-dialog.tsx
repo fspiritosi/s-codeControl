@@ -19,10 +19,9 @@ import { useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { createTraining, fetchTrainingInstructors, updateTrainingRecordFields } from '../actions.server';
+import type { TrainingInstructor } from '../shared/instructors';
 import { EMPTY_TRAINING_RECORD, type TrainingRecordData } from '../shared/record-fields';
 import { TrainingRecordFields } from './TrainingRecordFields';
-
-type Instructor = { id: string; full_name: string; position: string | null };
 
 export function TrainingCreateDialog() {
   const [formData, setFormData] = useState({
@@ -32,7 +31,7 @@ export function TrainingCreateDialog() {
   // Datos del acta de registro (tsk-540). Se guardan en un segundo paso, una vez
   // creada la capacitación, porque necesitan su id.
   const [record, setRecord] = useState<TrainingRecordData>(EMPTY_TRAINING_RECORD);
-  const [instructors, setInstructors] = useState<Instructor[]>([]);
+  const [instructors, setInstructors] = useState<TrainingInstructor[]>([]);
 
   const [isLoading, setIsLoading] = useState(false);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
@@ -40,7 +39,7 @@ export function TrainingCreateDialog() {
 
   useEffect(() => {
     if (!isDialogOpen) return;
-    fetchTrainingInstructors().then((data) => setInstructors(data as Instructor[]));
+    fetchTrainingInstructors().then((data) => setInstructors(data));
   }, [isDialogOpen]);
 
   const handleSubmit = async () => {
