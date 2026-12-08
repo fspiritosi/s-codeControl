@@ -2,6 +2,7 @@
 
 import { ColumnDef } from '@tanstack/react-table';
 import { Badge } from '@/shared/components/ui/badge';
+import { formatCuit } from '@/shared/lib/cuit';
 import { Button } from '@/shared/components/ui/button';
 import {
   DropdownMenu,
@@ -236,7 +237,16 @@ export function makeInvoiceColumns(isOwner: boolean): ColumnDef<any>[] {
     id: 'supplier',
     header: 'Proveedor',
     meta: { title: 'Proveedor' },
-    cell: ({ row }) => <span className="text-sm">{row.original.supplier?.business_name}</span>,
+    cell: ({ row }) => (
+      <div className="flex flex-col">
+        <span className="text-sm">{row.original.supplier?.business_name}</span>
+        {row.original.supplier?.tax_id && (
+          <span className="text-xs text-muted-foreground font-mono">
+            {formatCuit(row.original.supplier.tax_id)}
+          </span>
+        )}
+      </div>
+    ),
   },
   {
     accessorKey: 'issue_date',
