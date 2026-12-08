@@ -87,8 +87,6 @@ interface InvoiceOption {
   vat_amount: number;
   total: number;
   already_paid: number;
-  /** NC asociadas a la factura, ya descontadas de `remaining`. */
-  credit_notes_amount: number;
   remaining: number;
   /** total, already_paid y remaining están en esta moneda (tsk-576). */
   currency: string;
@@ -129,14 +127,10 @@ interface ItemDraft {
    * Cada factura en otra moneda puede pagarse a un tipo de cambio distinto.
    */
   rate_override: string;
-  // Importe base (saldo de la factura/gasto, sin restar sus NC) sobre el que
-  // se aplica el descuento.
+  // Importe base (saldo de la factura/gasto) antes de aplicar el descuento.
   base_amount: string;
   // % de descuento aplicado a esta línea (0-100). El amount ya es el neto.
   discount_pct: string;
-  // NC asociadas a la factura. Se restan después del descuento, no antes:
-  // neto = base × (1 − desc%) − NC.
-  credit_amount: string;
   // Pago a cuenta: sin comprobante, genera saldo a favor imputable después.
   is_on_account: boolean;
 }
@@ -275,8 +269,6 @@ export interface PaymentOrderEditData {
     currency?: string | null;
     exchange_rate?: number | null;
     discount_pct?: number;
-    /** NC asociadas a la factura de la línea. */
-    credit_notes_amount?: number;
     is_on_account?: boolean;
   }>;
   payments: Array<{
@@ -305,14 +297,11 @@ interface Props {
 
 const today = () => new Date().toISOString().slice(0, 10);
 
-// Neto a pagar = base × (1 − descuento%) − NC de la factura. El descuento va
-// sobre el importe de la factura, no sobre lo que queda después de las NC.
-// Redondeado a 2 decimales y nunca negativo.
-function netFromDiscount(baseAmount: string, discountPct: string, creditAmount = '0'): string {
+// Neto a pagar = base × (1 − descuento%). Redondeado a 2 decimales.
+function netFromDiscount(baseAmount: string, discountPct: string): string {
   const base = parseFloat(baseAmount) || 0;
   const disc = parseFloat(discountPct) || 0;
-  const credit = parseFloat(creditAmount) || 0;
-  const net = Math.max(0, Math.round((base * (1 - disc / 100) - credit) * 100) / 100);
+  const net = Math.round(base * (1 - disc / 100) * 100) / 100;
   return net.toFixed(2);
 }
 
@@ -504,10 +493,8 @@ export function NewPaymentOrderForm({
     initialData?.items?.map((i) => {
       const disc = i.discount_pct ?? 0;
       const amt = parseFloat(i.amount) || 0;
-      // Las NC solo cuentan si hay descuento: sin él, el monto es manual.
-      const credit = disc > 0 && disc < 100 ? (i.credit_notes_amount ?? 0) : 0;
-      // Reconstruye el importe base a partir del neto guardado, las NC y el %.
-      const base = disc > 0 && disc < 100 ? (amt + credit) / (1 - disc / 100) : amt;
+      // Reconstruye el importe base a partir del neto guardado y el % de descuento.
+      const base = disc > 0 && disc < 100 ? amt / (1 - disc / 100) : amt;
       return {
         invoice_id: i.invoice_id,
         expense_id: i.expense_id,
@@ -515,7 +502,6 @@ export function NewPaymentOrderForm({
         amount: i.amount,
         base_amount: (Math.round(base * 100) / 100).toFixed(2),
         discount_pct: disc ? String(disc) : '0',
-        credit_amount: credit.toFixed(2),
         currency: i.currency ?? BASE_CURRENCY,
         exchange_rate: i.exchange_rate ?? 1,
         // El TC guardado en la línea es el que se le aplicó. Si no coincide con
@@ -615,17 +601,13 @@ export function NewPaymentOrderForm({
       if (!inv) continue;
       const amount = Math.min(draftIt.amount, inv.remaining);
       if (amount <= 0) continue;
-      // Si se toma el saldo completo, las NC de la factura quedan aparte para
-      // que un descuento posterior se calcule sobre el importe sin ellas.
-      const credit = amount >= inv.remaining ? (inv.credit_notes_amount ?? 0) : 0;
       draftItems.push({
         invoice_id: inv.id,
         expense_id: null,
         invoice_label: inv.full_number,
         amount: amount.toFixed(2),
-        base_amount: (amount + credit).toFixed(2),
+        base_amount: amount.toFixed(2),
         discount_pct: '0',
-        credit_amount: credit.toFixed(2),
         currency: inv.currency ?? 'ARS',
         exchange_rate: inv.exchange_rate || 1,
         rate_override: '',
@@ -693,18 +675,8 @@ export function NewPaymentOrderForm({
     () => items.reduce((acc, i) => acc + toOrderCurrency(parseFloat(i.amount) || 0, i), 0),
     [items, toOrderCurrency]
   );
-  // Subtotal sin descuento: base menos NC de cada línea (lo que se pagaría sin descuento).
   const grossItemsTotal = useMemo(
-    () =>
-      items.reduce(
-        (acc, i) =>
-          acc +
-          toOrderCurrency(
-            Math.max(0, (parseFloat(i.base_amount) || 0) - (parseFloat(i.credit_amount) || 0)),
-            i
-          ),
-        0
-      ),
+    () => items.reduce((acc, i) => acc + toOrderCurrency(parseFloat(i.base_amount) || 0, i), 0),
     [items, toOrderCurrency]
   );
   const discountTotal = Math.round((grossItemsTotal - itemsTotal) * 100) / 100;
@@ -892,9 +864,7 @@ export function NewPaymentOrderForm({
       toast.info('Esa factura ya está agregada');
       return;
     }
-    // El descuento se aplica sobre el saldo sin las NC; las NC se restan después.
-    const credit = (invoice.credit_notes_amount ?? 0).toFixed(2);
-    const base = (invoice.remaining + (invoice.credit_notes_amount ?? 0)).toFixed(2);
+    const base = invoice.remaining.toFixed(2);
     setItems((prev) => [
       ...prev,
       {
@@ -903,8 +873,7 @@ export function NewPaymentOrderForm({
         invoice_label: invoice.full_number,
         base_amount: base,
         discount_pct: globalDiscount,
-        credit_amount: credit,
-        amount: netFromDiscount(base, globalDiscount, credit),
+        amount: netFromDiscount(base, globalDiscount),
         // El tipo de cambio sale de la factura, no de la cotización del día:
         // así el importe convertido coincide con lo que se facturó (tsk-576).
         currency: invoice.currency ?? 'ARS',
@@ -929,7 +898,6 @@ export function NewPaymentOrderForm({
         invoice_label: expense.full_number,
         base_amount: base,
         discount_pct: globalDiscount,
-        credit_amount: '0',
         amount: netFromDiscount(base, globalDiscount),
         // Los gastos no tienen moneda propia: van siempre en la base.
         currency: BASE_CURRENCY,
@@ -956,7 +924,6 @@ export function NewPaymentOrderForm({
         amount: '',
         base_amount: '',
         discount_pct: '0',
-        credit_amount: '0',
         // Un pago a cuenta no viene de un comprobante: se carga directo en la
         // moneda de la orden, sin conversión.
         currency: orderCurrency,
@@ -987,9 +954,7 @@ export function NewPaymentOrderForm({
   const updateItemAmount = (index: number, amount: string) => {
     setItems((prev) =>
       prev.map((item, i) =>
-        i === index
-          ? { ...item, amount, base_amount: amount, discount_pct: '0', credit_amount: '0' }
-          : item
+        i === index ? { ...item, amount, base_amount: amount, discount_pct: '0' } : item
       )
     );
   };
@@ -1005,11 +970,7 @@ export function NewPaymentOrderForm({
     setItems((prev) =>
       prev.map((item, i) =>
         i === index
-          ? {
-              ...item,
-              discount_pct: discount,
-              amount: netFromDiscount(item.base_amount, discount, item.credit_amount),
-            }
+          ? { ...item, discount_pct: discount, amount: netFromDiscount(item.base_amount, discount) }
           : item
       )
     );
@@ -1022,7 +983,7 @@ export function NewPaymentOrderForm({
       prev.map((item) => ({
         ...item,
         discount_pct: discount,
-        amount: netFromDiscount(item.base_amount, discount, item.credit_amount),
+        amount: netFromDiscount(item.base_amount, discount),
       }))
     );
   };
@@ -1570,8 +1531,6 @@ export function NewPaymentOrderForm({
                         {(parseFloat(item.discount_pct) || 0) > 0 && (
                           <p className="text-[11px] text-muted-foreground mt-1">
                             sobre ${(parseFloat(item.base_amount) || 0).toFixed(2)}
-                            {(parseFloat(item.credit_amount) || 0) > 0 &&
-                              ` − NC $${(parseFloat(item.credit_amount) || 0).toFixed(2)}`}
                           </p>
                         )}
                         {item.currency !== orderCurrency && (
