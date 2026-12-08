@@ -7,6 +7,11 @@ import { storageServer } from '@/shared/lib/storage-server';
 import { supabaseServer } from '@/shared/lib/supabase/server';
 import { revalidatePath } from 'next/cache';
 import { cookies } from 'next/headers';
+import {
+  INSTRUCTOR_SIGNATURE_MAX_BYTES,
+  isValidInstructorSignatureType,
+  type TrainingInstructor,
+} from './shared/instructors';
 import { validateForClose, validateForPublish, type TrainingRecordData } from './shared/record-fields';
 import { materialPathsSafeToDelete, versionLinks, type VersionNode } from './shared/versioning';
 import { publishTrainingVersion } from './version-actions.server';
@@ -1658,23 +1663,48 @@ const getCompanyId = async () => (await cookies()).get('actualComp')?.value ?? n
  * Capacitadores de la empresa. Antes el capacitador era una imagen pegada en el
  * Word; el cliente anticipó que puede cambiar, así que es un catálogo.
  */
-export const fetchTrainingInstructors = async () => {
+export const fetchTrainingInstructors = async (): Promise<TrainingInstructor[]> => {
   const company_id = await getCompanyId();
   if (!company_id) return [];
 
-  return prisma.training_instructors.findMany({
+  const instructors = await prisma.training_instructors.findMany({
     where: { company_id, is_active: true },
     select: { id: true, full_name: true, position: true, license_numbers: true, signature_path: true },
     orderBy: { full_name: 'asc' },
   });
+
+  return Promise.all(instructors.map(toTrainingInstructor));
 };
 
-export const createTrainingInstructor = async (data: {
+type InstructorRow = {
+  id: string;
+  full_name: string;
+  position: string | null;
+  license_numbers: string | null;
+  signature_path: string | null;
+};
+
+const toTrainingInstructor = async ({ signature_path, ...instructor }: InstructorRow): Promise<TrainingInstructor> => ({
+  id: instructor.id,
+  full_name: instructor.full_name,
+  position: instructor.position,
+  license_numbers: instructor.license_numbers,
+  signature_url: signature_path ? await storageServer.getPublicUrl('documents', signature_path) : null,
+});
+
+type InstructorInput = {
   full_name: string;
   position?: string | null;
   license_numbers?: string | null;
-  signature_path?: string | null;
-}) => {
+};
+
+const normalizeInstructorInput = (data: InstructorInput) => ({
+  full_name: data.full_name.trim(),
+  position: data.position?.trim() || null,
+  license_numbers: data.license_numbers?.trim() || null,
+});
+
+export const createTrainingInstructor = async (data: InstructorInput) => {
   try {
     const company_id = await getCompanyId();
     if (!company_id) return { success: false as const, error: 'No se ha seleccionado una empresa' };
@@ -1684,20 +1714,101 @@ export const createTrainingInstructor = async (data: {
     }
 
     const instructor = await prisma.training_instructors.create({
-      data: {
-        company_id,
-        full_name: data.full_name.trim(),
-        position: data.position?.trim() || null,
-        license_numbers: data.license_numbers?.trim() || null,
-        signature_path: data.signature_path || null,
-      },
+      data: { company_id, ...normalizeInstructorInput(data) },
     });
 
     revalidatePath('/dashboard/hse');
-    return { success: true as const, data: instructor };
+    return { success: true as const, data: await toTrainingInstructor(instructor) };
   } catch (error: any) {
     console.error('Error al crear capacitador:', error);
     return { success: false as const, error: `Error al crear el capacitador: ${error.message}` };
+  }
+};
+
+/**
+ * Edita los datos del capacitador. Impacta en todos los registros que se emitan
+ * a partir de ahora, incluidos los de capacitaciones ya cerradas: el PDF se
+ * arma al momento de descargarlo, no se guarda.
+ */
+export const updateTrainingInstructor = async (instructorId: string, data: InstructorInput) => {
+  try {
+    const company_id = await getCompanyId();
+    if (!company_id) return { success: false as const, error: 'No se ha seleccionado una empresa' };
+
+    if (!data.full_name?.trim()) {
+      return { success: false as const, error: 'El nombre del capacitador es obligatorio' };
+    }
+
+    const current = await prisma.training_instructors.findFirst({
+      where: { id: instructorId, company_id },
+      select: { id: true },
+    });
+    if (!current) return { success: false as const, error: 'No se encontró el capacitador' };
+
+    const instructor = await prisma.training_instructors.update({
+      where: { id: instructorId },
+      data: { ...normalizeInstructorInput(data), updated_at: new Date() },
+    });
+
+    revalidatePath('/dashboard/hse');
+    return { success: true as const, data: await toTrainingInstructor(instructor) };
+  } catch (error: any) {
+    console.error('Error al editar capacitador:', error);
+    return { success: false as const, error: `Error al editar el capacitador: ${error.message}` };
+  }
+};
+
+/**
+ * Sube la firma escaneada del capacitador (TKT-900) y la deja asociada.
+ *
+ * Cada carga usa un path nuevo: la URL pública es la misma para siempre si se
+ * pisa el archivo, y el CDN seguiría sirviendo la firma anterior un tiempo.
+ * La firma previa se borra después de actualizar la fila; si ese borrado falla
+ * solo queda un archivo huérfano.
+ */
+export const uploadTrainingInstructorSignature = async (instructorId: string, formData: FormData) => {
+  try {
+    const company_id = await getCompanyId();
+    if (!company_id) return { success: false as const, error: 'No se ha seleccionado una empresa' };
+
+    const file = formData.get('signature');
+    if (!(file instanceof File) || file.size === 0) {
+      return { success: false as const, error: 'No se recibió el archivo de la firma' };
+    }
+    if (!isValidInstructorSignatureType(file.type)) {
+      return { success: false as const, error: 'La firma debe ser una imagen PNG o JPG' };
+    }
+    if (file.size > INSTRUCTOR_SIGNATURE_MAX_BYTES) {
+      return { success: false as const, error: 'La imagen de la firma no puede superar los 900 KB' };
+    }
+
+    const current = await prisma.training_instructors.findFirst({
+      where: { id: instructorId, company_id },
+      select: { signature_path: true },
+    });
+    if (!current) return { success: false as const, error: 'No se encontró el capacitador' };
+
+    const ext = file.type === 'image/png' ? 'png' : 'jpg';
+    const path = `training-signatures/instructors/${company_id}/${instructorId}-${Date.now()}.${ext}`;
+
+    await storageServer.upload('documents', path, file, { contentType: file.type, upsert: false });
+
+    const instructor = await prisma.training_instructors.update({
+      where: { id: instructorId },
+      data: { signature_path: path, updated_at: new Date() },
+    });
+
+    if (current.signature_path) {
+      await storageServer.remove('documents', [current.signature_path]).catch((error) => {
+        console.error('No se pudo borrar la firma anterior del capacitador:', error);
+      });
+    }
+
+    revalidatePath('/dashboard/hse');
+    return { success: true as const, data: await toTrainingInstructor(instructor) };
+  } catch (error: any) {
+    console.error('Error al subir la firma del capacitador:', error);
+    return { success: false as const, error: `Error al subir la firma: ${error.message}` };
   }
 };
 
