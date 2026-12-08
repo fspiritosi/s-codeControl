@@ -2494,6 +2494,7 @@ enum payment_method {
   CREDIT_CARD
   ACCOUNT
   DEBIN_CREDIN
+  AUTOMATIC_DEBIT
 }
 
 enum payment_order_status {

@@ -1876,9 +1876,13 @@ export function NewPaymentOrderForm({
                   </div>
                 )}
 
-                {['TRANSFER', 'DEBIT_CARD', 'CREDIT_CARD', 'DEBIN_CREDIN'].includes(p.payment_method) && (
+                {['TRANSFER', 'DEBIT_CARD', 'CREDIT_CARD', 'DEBIN_CREDIN', 'AUTOMATIC_DEBIT'].includes(
+                  p.payment_method
+                ) && (
                   <div className="md:col-span-3 space-y-1.5">
-                    <Label>Cuenta bancaria</Label>
+                    <Label>
+                      {p.payment_method === 'AUTOMATIC_DEBIT' ? 'Cuenta a debitar' : 'Cuenta bancaria'}
+                    </Label>
                     <Select
                       value={p.bank_account_id ?? ''}
                       onValueChange={(v) => updatePayment(idx, { bank_account_id: v })}

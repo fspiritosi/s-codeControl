@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { paymentOrderSchema } from './payment-order-validators';
+import { paymentOrderPaymentSchema, paymentOrderSchema } from './payment-order-validators';
 
 /**
  * El caso de TKT-586: una NC cubre el total de los comprobantes y no queda nada
@@ -58,6 +58,31 @@ describe('paymentOrderSchema — orden cubierta por crédito', () => {
         },
       ],
       credits: [{ credit_note_id: creditNoteId, amount: '600.00' }],
+    });
+
+    expect(result.success).toBe(true);
+  });
+});
+
+describe('paymentOrderPaymentSchema — débito automático', () => {
+  it('exige la cuenta de la que se debita', () => {
+    const result = paymentOrderPaymentSchema.safeParse({
+      payment_method: 'AUTOMATIC_DEBIT',
+      amount: '500.00',
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.error?.issues[0]).toMatchObject({
+      path: ['bank_account_id'],
+      message: 'Seleccioná la cuenta de la que se debita',
+    });
+  });
+
+  it('acepta el pago con la cuenta seleccionada', () => {
+    const result = paymentOrderPaymentSchema.safeParse({
+      payment_method: 'AUTOMATIC_DEBIT',
+      amount: '500.00',
+      bank_account_id: '44444444-4444-4444-8444-444444444444',
     });
 
     expect(result.success).toBe(true);

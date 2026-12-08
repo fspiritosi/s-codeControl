@@ -958,7 +958,7 @@ export async function updatePaymentOrder(id: string, data: PaymentOrderFormData)
  * Confirma una orden de pago. Por cada payment genera:
  *   - CASH → cash_movement tipo EXPENSE en la caja (requiere sesión abierta)
  *   - TRANSFER / DEBIN_CREDIN → bank_movement tipo TRANSFER_OUT + actualiza balance
- *   - DEBIT_CARD / CREDIT_CARD → bank_movement tipo DEBIT + actualiza balance
+ *   - DEBIT_CARD / CREDIT_CARD / AUTOMATIC_DEBIT → bank_movement tipo DEBIT + actualiza balance
  *   - CHECK → solo queda registrado en payment_order_payments.check_number
  *     (el cheque propio se carga aparte desde el módulo de cheques)
  *   - ACCOUNT → no impacta tesorería (cuenta corriente con proveedor)
@@ -1020,10 +1020,14 @@ export async function confirmPaymentOrder(id: string) {
         (p.payment_method === 'TRANSFER' ||
           p.payment_method === 'DEBIT_CARD' ||
           p.payment_method === 'CREDIT_CARD' ||
-          p.payment_method === 'DEBIN_CREDIN') &&
+          p.payment_method === 'DEBIN_CREDIN' ||
+          p.payment_method === 'AUTOMATIC_DEBIT') &&
         !p.bank_account_id
       ) {
-        return { error: 'Hay un pago con tarjeta/transferencia/DEBIN/CREDIN sin cuenta bancaria asignada' };
+        return {
+          error:
+            'Hay un pago con tarjeta/transferencia/DEBIN/CREDIN/débito automático sin cuenta bancaria asignada',
+        };
       }
       if (p.bank_account_id) {
         const account = await prisma.bank_accounts.findUnique({
@@ -1096,13 +1100,17 @@ export async function confirmPaymentOrder(id: string) {
           (p.payment_method === 'TRANSFER' ||
             p.payment_method === 'DEBIT_CARD' ||
             p.payment_method === 'CREDIT_CARD' ||
-            p.payment_method === 'DEBIN_CREDIN') &&
+            p.payment_method === 'DEBIN_CREDIN' ||
+            p.payment_method === 'AUTOMATIC_DEBIT') &&
           p.bank_account_id
         ) {
           // DEBIN/CREDIN y TRANSFER son transferencias electrónicas (TRANSFER_OUT);
-          // las tarjetas se registran como DEBIT. Todas restan del saldo de la cuenta.
+          // las tarjetas y el débito automático se registran como DEBIT. Todas
+          // restan del saldo de la cuenta.
           const movementType =
-            p.payment_method === 'DEBIT_CARD' || p.payment_method === 'CREDIT_CARD'
+            p.payment_method === 'DEBIT_CARD' ||
+            p.payment_method === 'CREDIT_CARD' ||
+            p.payment_method === 'AUTOMATIC_DEBIT'
               ? 'DEBIT'
               : 'TRANSFER_OUT';
 
