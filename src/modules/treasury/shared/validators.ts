@@ -115,6 +115,7 @@ export const PAYMENT_METHOD_LABELS = {
   CREDIT_CARD: 'Tarjeta de crédito',
   ACCOUNT: 'Cuenta corriente',
   DEBIN_CREDIN: 'DEBIN/CREDIN',
+  AUTOMATIC_DEBIT: 'Débito automático',
 } as const;
 
 export const PAYMENT_ORDER_STATUS_LABELS = {
