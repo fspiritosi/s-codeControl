@@ -29,6 +29,20 @@ import {
   buildDateRangeFiltersWhere,
 } from '@/shared/components/data-table/helpers';
 import { revalidatePath } from 'next/cache';
+import { cuitDigits } from '@/shared/lib/cuit';
+
+/**
+ * Condición sobre el proveedor de la factura: razón social que contenga el
+ * texto o, si el texto parece un CUIT (solo dígitos, guiones, puntos o
+ * espacios), CUIT que contenga esos dígitos. El CUIT se guarda sin guiones, así
+ * que se busca con o sin ellos (TKT-901).
+ */
+function supplierSearchWhere(term: string) {
+  const byName = { business_name: { contains: term, mode: 'insensitive' } };
+  const digits = cuitDigits(term);
+  if (!digits || !/^[\d\s.\-]+$/.test(term.trim())) return byName;
+  return { OR: [byName, { tax_id: { contains: digits } }] };
+}
 
 export async function getPurchaseInvoicesPaginated(searchParams: DataTableSearchParams) {
   const { companyId } = await getActionContext();
@@ -43,7 +57,7 @@ export async function getPurchaseInvoicesPaginated(searchParams: DataTableSearch
     if (state.search) {
       where.OR = [
         { full_number: { contains: state.search, mode: 'insensitive' } },
-        { supplier: { business_name: { contains: state.search, mode: 'insensitive' } } },
+        { supplier: supplierSearchWhere(state.search) },
       ];
     }
 
@@ -55,7 +69,7 @@ export async function getPurchaseInvoicesPaginated(searchParams: DataTableSearch
 
     const supplierFilter = state.filters.supplier?.[0];
     if (supplierFilter) {
-      where.supplier = { business_name: { contains: supplierFilter, mode: 'insensitive' } };
+      where.supplier = supplierSearchWhere(supplierFilter);
     }
 
     const dateWhere = buildDateRangeFiltersWhere(state.filters, ['issue_date']);
@@ -64,7 +78,7 @@ export async function getPurchaseInvoicesPaginated(searchParams: DataTableSearch
     const [data, total] = await Promise.all([
       prisma.purchase_invoices.findMany({
         where: where as any,
-        include: { supplier: { select: { business_name: true } } },
+        include: { supplier: { select: { business_name: true, tax_id: true } } },
         skip,
         take,
         orderBy: { created_at: 'desc' },
