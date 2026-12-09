@@ -9,6 +9,7 @@ import {
   computePurchaseOutstanding,
   computeSupplierCreditBalance,
   isCreditNoteVoucherType,
+  paidWithDiscount,
 } from '@/shared/lib/purchase-invoice-balance';
 import {
   getAppliedCreditByInvoice,
@@ -153,7 +154,7 @@ export async function getInvoicesForCreditApplication(
       total: true,
       payment_order_items: {
         where: { payment_order: { status: 'PAID' } },
-        select: { amount: true },
+        select: { amount: true, discount_amount: true },
       },
     },
     orderBy: { issue_date: 'asc' },
@@ -169,7 +170,7 @@ export async function getInvoicesForCreditApplication(
   return eligible
     .map((inv) => {
       const total = Number(inv.total);
-      const paid = inv.payment_order_items.reduce((acc, i) => acc + Number(i.amount), 0);
+      const paid = inv.payment_order_items.reduce((acc, i) => acc + paidWithDiscount(i), 0);
       return {
         id: inv.id,
         full_number: inv.full_number,
@@ -259,14 +260,14 @@ export async function applySupplierCredit(input: {
       const [paidAgg, creditNotes, appliedCredit] = await Promise.all([
         tx.payment_order_items.aggregate({
           where: { invoice_id: invoice.id, payment_order: { status: 'PAID' } },
-          _sum: { amount: true },
+          _sum: { amount: true, discount_amount: true },
         }),
         getCreditNoteAmountsByInvoice([invoice.id], tx),
         getAppliedCreditByInvoice([invoice.id], tx),
       ]);
       const outstanding = computePurchaseOutstanding({
         total: Number(invoice.total),
-        paid: Number(paidAgg._sum.amount ?? 0),
+        paid: paidWithDiscount(paidAgg._sum),
         creditNotes: creditNotes.get(invoice.id) ?? 0,
         creditApplied: appliedCredit.get(invoice.id) ?? 0,
       });

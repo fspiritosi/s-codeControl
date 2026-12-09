@@ -10,7 +10,7 @@ import {
   PURCHASE_INVOICE_ATTACHMENT_ALLOWED_MIME,
   PURCHASE_INVOICE_ATTACHMENT_MAX_BYTES,
 } from '@/modules/purchasing/shared/validators';
-import { recalcInvoicingStatus } from '@/modules/purchasing/shared/recalc-invoicing-status';
+import { recalcInvoicingStatus } from '@/shared/lib/recalc-invoicing-status';
 import {
   BASE_CURRENCY,
   invoiceAmountInOrderCurrency,

@@ -31,8 +31,42 @@ import {
   getSupplierCreditNotesWithAvailability,
 } from '@/shared/lib/credit-notes';
 import { convertAmount, effectiveRate } from '@/shared/lib/currency-conversion';
+import { confirmDraftPurchaseInvoices } from '@/shared/lib/purchase-invoice-confirm';
+import { recalcInvoicingStatusMany } from '@/shared/lib/recalc-invoicing-status';
+import { discountAmountsByLine } from '../../shared/payment-order-discount';
 
 const columnMap: Record<string, string> = { status: 'status' };
+
+/** Facturas imputadas en los ítems de una OP (sin repetir). */
+function orderInvoiceIds(items: { invoice_id?: string | null }[]): string[] {
+  return Array.from(new Set(items.map((i) => i.invoice_id).filter((v): v is string => !!v)));
+}
+
+/**
+ * Importe que el descuento condona en cada ítem, en la moneda del comprobante
+ * (TKT-905). `creditsTotal` va en la moneda de la orden, como en el formulario.
+ */
+function itemDiscountAmounts(
+  items: {
+    amount: number;
+    converted: number;
+    discount_pct?: number | null;
+    base_amount?: number | null;
+    is_on_account?: boolean | null;
+  }[],
+  creditsTotal: number
+): number[] {
+  return discountAmountsByLine(
+    items.map((i) => ({
+      amount: i.amount,
+      base: i.base_amount ?? null,
+      discountPct: i.discount_pct ?? 0,
+      toOrderRate: i.amount > 0 && i.converted > 0 ? i.converted / i.amount : 1,
+      isOnAccount: i.is_on_account ?? false,
+    })),
+    creditsTotal
+  );
+}
 const textFilterColumns = ['full_number'];
 const dateRangeColumns = ['date', 'scheduled_payment_date'];
 
@@ -268,6 +302,7 @@ export async function getPaymentOrderById(id: string) {
       exchange_rate: Number(i.exchange_rate),
       amount_in_order_currency: Number(i.amount_in_order_currency),
       discount_pct: Number(i.discount_pct),
+      discount_amount: Number(i.discount_amount),
       invoice: i.invoice ? { ...i.invoice, total: Number(i.invoice.total) } : null,
       expense: i.expense ? { ...i.expense, amount: Number(i.expense.amount) } : null,
     })),
@@ -404,7 +439,7 @@ export async function getPendingPurchaseInvoices(supplierId: string) {
       // items se conservan (audit), pero no deben descontar del saldo pendiente.
       payment_order_items: {
         where: { payment_order: { status: { not: 'CANCELLED' } } },
-        select: { amount: true },
+        select: { amount: true, discount_amount: true },
       },
     },
     orderBy: { issue_date: 'asc' },
@@ -415,8 +450,9 @@ export async function getPendingPurchaseInvoices(supplierId: string) {
 
   return invoices
     .map((inv) => {
+      // Lo que un descuento condonó ya no se debe: cuenta como cancelado (TKT-905).
       const alreadyPaid = inv.payment_order_items.reduce(
-        (acc, item) => acc + Number(item.amount),
+        (acc, item) => acc + Number(item.amount) + Number(item.discount_amount),
         0
       );
       const total = Number(inv.total);
@@ -490,7 +526,7 @@ export async function getPendingExpenses(supplierId?: string) {
       // Igual que en facturas: ignorar imputaciones de OPs anuladas.
       payment_order_items: {
         where: { payment_order: { status: { not: 'CANCELLED' } } },
-        select: { amount: true },
+        select: { amount: true, discount_amount: true },
       },
     },
     orderBy: { date: 'asc' },
@@ -499,7 +535,7 @@ export async function getPendingExpenses(supplierId?: string) {
   return expenses
     .map((exp) => {
       const alreadyPaid = exp.payment_order_items.reduce(
-        (acc, item) => acc + Number(item.amount),
+        (acc, item) => acc + Number(item.amount) + Number(item.discount_amount),
         0
       );
       const total = Number(exp.amount);
@@ -662,6 +698,7 @@ export async function createPaymentOrder(data: PaymentOrderFormData) {
     const credits = convertCredits(parsed.data.credits, orderRef);
     const creditsTotal = Math.round(credits.reduce((acc, c) => acc + c.converted, 0) * 100) / 100;
     const netToPay = Math.round((totalAmount - retentionsTotal - creditsTotal) * 100) / 100;
+    const discountAmounts = itemDiscountAmounts(itemsWithConversion, creditsTotal);
 
     if (retentions.length > 0) {
       const taxIds = Array.from(new Set(retentions.map((r) => r.tax_type_id)));
@@ -709,7 +746,7 @@ export async function createPaymentOrder(data: PaymentOrderFormData) {
     const nextNumber = (last?.number ?? 0) + 1;
     const fullNumber = `OP-${String(nextNumber).padStart(5, '0')}`;
 
-    const order = await prisma.$transaction(async (tx) => {
+    const { order, affectedOrderIds } = await prisma.$transaction(async (tx) => {
       const created = await tx.payment_orders.create({
       data: {
         company_id: companyId,
@@ -730,7 +767,7 @@ export async function createPaymentOrder(data: PaymentOrderFormData) {
         status: 'DRAFT',
         created_by: user.id,
         items: {
-          create: itemsWithConversion.map((i) => ({
+          create: itemsWithConversion.map((i, idx) => ({
             invoice_id: i.invoice_id || null,
             expense_id: i.expense_id || null,
             is_on_account: i.is_on_account ?? false,
@@ -741,6 +778,7 @@ export async function createPaymentOrder(data: PaymentOrderFormData) {
             exchange_rate: i.rate,
             amount_in_order_currency: i.converted,
             discount_pct: Math.round((i.discount_pct ?? 0) * 100) / 100,
+            discount_amount: discountAmounts[idx],
           })),
         },
         payments: {
@@ -768,10 +806,18 @@ export async function createPaymentOrder(data: PaymentOrderFormData) {
         credits,
       });
 
-      return created;
+      // Una factura en borrador imputada a la OP pasa a Confirmada (TKT-905).
+      const { affectedOrderIds } = await confirmDraftPurchaseInvoices(
+        orderInvoiceIds(parsed.data.items),
+        tx
+      );
+
+      return { order: created, affectedOrderIds };
     });
 
+    await recalcInvoicingStatusMany(affectedOrderIds);
     revalidatePath('/dashboard/treasury');
+    revalidatePath('/dashboard/purchasing');
 
     // Notificar a usuarios con tesoreria.confirm (excepto al creador).
     await createNotification({
@@ -846,6 +892,7 @@ export async function updatePaymentOrder(id: string, data: PaymentOrderFormData)
     const credits = convertCredits(parsed.data.credits, orderRef);
     const creditsTotal = Math.round(credits.reduce((acc, c) => acc + c.converted, 0) * 100) / 100;
     const netToPay = Math.round((totalAmount - retentionsTotal - creditsTotal) * 100) / 100;
+    const discountAmounts = itemDiscountAmounts(itemsWithConversion, creditsTotal);
 
     if (retentions.length > 0) {
       const taxIds = Array.from(new Set(retentions.map((r) => r.tax_type_id)));
@@ -884,7 +931,7 @@ export async function updatePaymentOrder(id: string, data: PaymentOrderFormData)
       }
     }
 
-    await prisma.$transaction(async (tx) => {
+    const confirmed = await prisma.$transaction(async (tx) => {
       await tx.payment_order_items.deleteMany({ where: { payment_order_id: id } });
       await tx.payment_order_payments.deleteMany({ where: { payment_order_id: id } });
       await tx.payment_order_retentions.deleteMany({ where: { payment_order_id: id } });
@@ -908,7 +955,7 @@ export async function updatePaymentOrder(id: string, data: PaymentOrderFormData)
           net_to_pay: netToPay,
           notes: parsed.data.notes || null,
           items: {
-            create: itemsWithConversion.map((i) => ({
+            create: itemsWithConversion.map((i, idx) => ({
               invoice_id: i.invoice_id || null,
               expense_id: i.expense_id || null,
               is_on_account: i.is_on_account ?? false,
@@ -916,6 +963,9 @@ export async function updatePaymentOrder(id: string, data: PaymentOrderFormData)
               currency: i.itemCurrency,
               exchange_rate: i.rate,
               amount_in_order_currency: i.converted,
+              // Antes no se guardaba: editar un borrador perdía el % de descuento.
+              discount_pct: Math.round((i.discount_pct ?? 0) * 100) / 100,
+              discount_amount: discountAmounts[idx],
             })),
           },
           payments: {
@@ -943,8 +993,13 @@ export async function updatePaymentOrder(id: string, data: PaymentOrderFormData)
         credits,
         excludeOrderId: id,
       });
+
+      // Igual que al crear: las facturas en borrador imputadas se confirman (TKT-905).
+      return confirmDraftPurchaseInvoices(orderInvoiceIds(parsed.data.items), tx);
     });
 
+    await recalcInvoicingStatusMany(confirmed.affectedOrderIds);
+    revalidatePath('/dashboard/purchasing');
     revalidatePath('/dashboard/treasury');
     revalidatePath(`/dashboard/treasury/payment-orders/${id}`);
     return { data: { id }, error: null };
@@ -1253,7 +1308,7 @@ export async function markPaymentOrderAsPaid(id: string): Promise<{
       new Set(order.items.map((i) => i.expense_id).filter((v): v is string => !!v))
     );
 
-    await prisma.$transaction(async (tx) => {
+    const { affectedOrderIds } = await prisma.$transaction(async (tx) => {
       await tx.payment_orders.update({
         where: { id },
         data: {
@@ -1263,8 +1318,13 @@ export async function markPaymentOrderAsPaid(id: string): Promise<{
         },
       });
 
+      // Una factura que siga en borrador (OP creada antes de que se confirmaran
+      // solas) se confirma acá: el recálculo de pago ignora los borradores y la
+      // factura nunca llegaba a "Pagada" (TKT-905).
+      const confirmedDrafts = await confirmDraftPurchaseInvoices(invoiceIds, tx);
+
       // El estado de cada factura se deriva con el criterio unificado:
-      // cobertura = pagos imputados + notas de crédito aplicadas.
+      // cobertura = pagos imputados (+ lo condonado por descuento) + NC aplicadas.
       await recalcPurchaseInvoiceStatusMany(invoiceIds, tx);
 
       // Actualizar status de gastos vinculados. En lote por el mismo motivo que
@@ -1279,13 +1339,19 @@ export async function markPaymentOrderAsPaid(id: string): Promise<{
           tx.payment_order_items.groupBy({
             by: ['expense_id'],
             where: { expense_id: { in: expenseIds }, payment_order: { status: 'PAID' } },
-            _sum: { amount: true },
+            _sum: { amount: true, discount_amount: true },
           }),
         ]);
 
+        // Lo condonado por descuento cancela el gasto igual que lo pagado.
         const paidByExpense = new Map<string, number>();
         for (const g of paidGroups) {
-          if (g.expense_id) paidByExpense.set(g.expense_id, Number(g._sum.amount ?? 0));
+          if (g.expense_id) {
+            paidByExpense.set(
+              g.expense_id,
+              Number(g._sum.amount ?? 0) + Number(g._sum.discount_amount ?? 0)
+            );
+          }
         }
 
         const idsByNextStatus = new Map<'PAID' | 'PARTIAL_PAID', string[]>();
@@ -1309,10 +1375,20 @@ export async function markPaymentOrderAsPaid(id: string): Promise<{
           await tx.expenses.updateMany({ where: { id: { in: ids } }, data: { status } });
         }
       }
+
+      return confirmedDrafts;
     },
     // El cuerpo ya no crece con la cantidad de ítems, pero el default de Prisma
     // (5 s) deja poco margen ante una OP muy grande o una base con latencia alta.
     { timeout: 30_000, maxWait: 10_000 });
+
+    // La OP ya quedó pagada: si falla el recálculo de las OCs no se informa como
+    // error (se corrige al próximo recálculo de esa OC).
+    try {
+      await recalcInvoicingStatusMany(affectedOrderIds);
+    } catch (err) {
+      console.error('Error recalculando facturación de OCs tras pagar la OP:', err);
+    }
 
     // Mail al proveedor (fuera de la transacción)
     let emailStatus: 'SENT' | 'NO_EMAIL' | 'FAILED' = 'FAILED';

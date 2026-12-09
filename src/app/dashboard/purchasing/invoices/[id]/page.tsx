@@ -85,6 +85,7 @@ export default async function InvoiceDetailPage({ params }: { params: Promise<{ 
       date: it.payment_order!.date,
       status: it.payment_order!.status as keyof typeof PAYMENT_ORDER_STATUS_LABELS,
       appliedAmount: Number(it.amount),
+      discountAmount: Number(it.discount_amount),
     }))
     .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
 
@@ -403,6 +404,11 @@ export default async function InvoiceDetailPage({ params }: { params: Promise<{ 
                       </TableCell>
                       <TableCell className="text-right font-mono">
                         ${po.appliedAmount.toFixed(2)}
+                        {po.discountAmount > 0 && (
+                          <div className="text-xs text-muted-foreground">
+                            + ${po.discountAmount.toFixed(2)} de descuento
+                          </div>
+                        )}
                       </TableCell>
                       <TableCell className="text-right">
                         <Button variant="ghost" size="sm" asChild>

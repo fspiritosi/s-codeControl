@@ -15,7 +15,8 @@ import {
   ISSUED_PURCHASE_INVOICE_STATUSES,
 } from '@/modules/purchasing/shared/types';
 import { getVoucherTypeSupplierError, isVatFreeVoucherType } from '@/shared/lib/purchase-voucher-rules';
-import { recalcInvoicingStatusMany } from '@/modules/purchasing/shared/recalc-invoicing-status';
+import { recalcInvoicingStatusMany } from '@/shared/lib/recalc-invoicing-status';
+import { confirmDraftPurchaseInvoices } from '@/shared/lib/purchase-invoice-confirm';
 import {
   recalcPurchaseInvoiceStatus,
   recalcPurchaseInvoiceStatusMany,
@@ -850,16 +851,9 @@ export async function updatePurchaseInvoice(
 
 export async function confirmPurchaseInvoice(id: string) {
   try {
-    // Traer factura con líneas + relación a línea de OC (para conocer order_id)
     const invoice = await prisma.purchase_invoices.findUnique({
       where: { id },
-      include: {
-        lines: {
-          include: {
-            purchase_order_line: { select: { id: true, order_id: true, quantity: true, invoiced_qty: true } },
-          },
-        },
-      },
+      select: { status: true, voucher_type: true, original_invoice_id: true },
     });
 
     if (!invoice) {
@@ -869,54 +863,11 @@ export async function confirmPurchaseInvoice(id: string) {
       return { error: 'La factura no está en estado borrador' };
     }
 
-    // Derivar todas las OCs afectadas: por vínculo de CABECERA y por LÍNEA.
-    // (Antes solo se miraban las líneas, así una factura ligada solo por cabecera
-    //  no disparaba el recálculo y dejaba la OC en NOT_INVOICED — tsk-478.)
-    const affectedOrderIds = new Set<string>();
-    if (invoice.purchase_order_id) {
-      affectedOrderIds.add(invoice.purchase_order_id);
-    }
-    for (const l of invoice.lines) {
-      if (l.purchase_order_line?.order_id) {
-        affectedOrderIds.add(l.purchase_order_line.order_id);
-      }
-    }
-
-    // Transacción 1: marcar CONFIRMED + incrementar invoiced_qty con CLAMP defensivo
-    const ops: any[] = [
-      prisma.purchase_invoices.update({
-        where: { id, status: 'DRAFT' },
-        data: { status: 'CONFIRMED' },
-      }),
-    ];
-
-    for (const invLine of invoice.lines) {
-      const pol = invLine.purchase_order_line;
-      if (!pol) continue;
-
-      const ordered = Number(pol.quantity);
-      const alreadyInvoiced = Number(pol.invoiced_qty);
-      const pending = Math.max(0, ordered - alreadyInvoiced);
-      const wanted = Number(invLine.quantity);
-      const increment = Math.max(0, Math.min(wanted, pending));
-
-      if (increment < wanted) {
-        console.warn(
-          `[confirmPurchaseInvoice] Clamp applied on PO line ${pol.id}: wanted=${wanted}, pending=${pending}, increment=${increment}`
-        );
-      }
-
-      if (increment > 0) {
-        ops.push(
-          prisma.purchase_order_lines.update({
-            where: { id: pol.id },
-            data: { invoiced_qty: { increment } },
-          })
-        );
-      }
-    }
-
-    await prisma.$transaction(ops);
+    // Marcar CONFIRMED + incrementar invoiced_qty con CLAMP defensivo. Las OCs
+    // afectadas salen del vínculo por CABECERA y por LÍNEA (tsk-478).
+    const { affectedOrderIds } = await prisma.$transaction((tx) =>
+      confirmDraftPurchaseInvoices([id], tx)
+    );
 
     // Recalcular invoicing_status de todas las OCs afectadas (cabecera + líneas)
     // con el criterio unificado (verifica cantidades por línea y montos vs OC).

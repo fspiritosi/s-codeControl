@@ -35,6 +35,13 @@ export const paymentOrderItemSchema = z
       .max(100, 'El descuento no puede superar 100%')
       .optional()
       .default(0),
+    /**
+     * Saldo del comprobante sobre el que se aplicó el descuento, en su moneda.
+     * Con él el servidor guarda cuánto condonó el descuento (TKT-905); si falta
+     * o no cuadra con `amount`, lo reconstruye desde el % (ver
+     * `discountAmountsByLine`).
+     */
+    base_amount: z.coerce.number().nonnegative().optional().nullable(),
     /** Pago a cuenta: sin comprobante, genera saldo a favor del proveedor. */
     is_on_account: z.boolean().optional().default(false),
   })

@@ -8,6 +8,7 @@ import { revalidatePath } from 'next/cache';
 import {
   computePurchaseOutstanding,
   isCreditNoteVoucherType,
+  paidWithDiscount,
 } from '@/shared/lib/purchase-invoice-balance';
 import {
   getAppliedCreditByInvoice,
@@ -135,7 +136,7 @@ export async function getInvoicesForCreditNoteApplication(
       total: true,
       payment_order_items: {
         where: { payment_order: { status: 'PAID' } },
-        select: { amount: true },
+        select: { amount: true, discount_amount: true },
       },
     },
     orderBy: { issue_date: 'asc' },
@@ -151,7 +152,7 @@ export async function getInvoicesForCreditNoteApplication(
   return eligible
     .map((inv) => {
       const total = Number(inv.total);
-      const paid = inv.payment_order_items.reduce((acc, i) => acc + Number(i.amount), 0);
+      const paid = inv.payment_order_items.reduce((acc, i) => acc + paidWithDiscount(i), 0);
       return {
         id: inv.id,
         full_number: inv.full_number,
@@ -180,7 +181,7 @@ async function getInvoiceOutstanding(invoiceId: string, client: any = prisma): P
   const [paidAgg, creditNotes, appliedCredit] = await Promise.all([
     client.payment_order_items.aggregate({
       where: { invoice_id: invoiceId, payment_order: { status: 'PAID' } },
-      _sum: { amount: true },
+      _sum: { amount: true, discount_amount: true },
     }),
     getCreditNoteAmountsByInvoice([invoiceId], client),
     getAppliedCreditByInvoice([invoiceId], client),
@@ -188,7 +189,7 @@ async function getInvoiceOutstanding(invoiceId: string, client: any = prisma): P
 
   return computePurchaseOutstanding({
     total: Number(invoice.total),
-    paid: Number(paidAgg._sum.amount ?? 0),
+    paid: paidWithDiscount(paidAgg._sum),
     creditNotes: creditNotes.get(invoiceId) ?? 0,
     creditApplied: appliedCredit.get(invoiceId) ?? 0,
   });

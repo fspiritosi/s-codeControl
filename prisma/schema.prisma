@@ -2821,6 +2821,11 @@ model payment_order_items {
   /// y lo que cuadra contra los pagos.
   amount_in_order_currency Decimal @db.Decimal(15, 2)
   discount_pct             Decimal @default(0) @db.Decimal(5, 2)
+  /// Importe que el descuento le condonó al comprobante, EN SU MONEDA (como
+  /// `amount`). La factura queda cancelada por `amount + discount_amount`: sin
+  /// este término una factura pagada con descuento quedaba en pago parcial con
+  /// el descuento como saldo pendiente (TKT-905).
+  discount_amount          Decimal @default(0) @db.Decimal(15, 2)
   /// Pago a cuenta: ítem sin comprobante que genera saldo a favor del proveedor.
   is_on_account            Boolean @default(false)
 
