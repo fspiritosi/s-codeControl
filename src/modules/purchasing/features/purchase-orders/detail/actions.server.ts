@@ -9,7 +9,13 @@ import {
   PURCHASE_INVOICE_ATTACHMENT_ALLOWED_MIME,
   PURCHASE_INVOICE_ATTACHMENT_MAX_BYTES,
 } from '@/modules/purchasing/shared/validators';
-import { recalcInvoicingStatus } from '@/modules/purchasing/shared/recalc-invoicing-status';
+import { recalcInvoicingStatus } from '@/shared/lib/recalc-invoicing-status';
+import {
+  BASE_CURRENCY,
+  invoiceAmountInOrderCurrency,
+  resolveInvoiceOrderRates,
+  sumInOrderCurrency,
+} from '@/shared/lib/currency-conversion';
 import { revalidatePath } from 'next/cache';
 
 const ALLOWED_MIME_SET = new Set<string>(PURCHASE_INVOICE_ATTACHMENT_ALLOWED_MIME as readonly string[]);
@@ -25,7 +31,7 @@ function getExtensionFromMime(mime: string): string {
 async function getOrderOrThrow(orderId: string, companyId: string) {
   const order = await prisma.purchase_orders.findFirst({
     where: { id: orderId, company_id: companyId },
-    select: { id: true, supplier_id: true, total: true },
+    select: { id: true, supplier_id: true, total: true, currency: true },
   });
   if (!order) throw new Error('Orden de compra no encontrada');
   return order;
@@ -55,11 +61,23 @@ export async function getImputableInvoices(orderId: string) {
       original_invoice_id: null,
       status: { not: 'CANCELLED' },
     },
-    select: { id: true, full_number: true, total: true, issue_date: true, status: true },
+    select: {
+      id: true,
+      full_number: true,
+      total: true,
+      currency: true,
+      order_exchange_rate: true,
+      issue_date: true,
+      status: true,
+    },
     orderBy: { issue_date: 'desc' },
   });
 
-  return invoices.map((i) => ({ ...i, total: Number(i.total) }));
+  return invoices.map((i) => ({
+    ...i,
+    total: Number(i.total),
+    order_exchange_rate: i.order_exchange_rate != null ? Number(i.order_exchange_rate) : null,
+  }));
 }
 
 /** Gastos del mismo proveedor (o sin proveedor), sin OC asignada. */
@@ -87,21 +105,26 @@ export async function getImputableExpenses(orderId: string) {
   return expenses.map((e) => ({ ...e, amount: Number(e.amount) }));
 }
 
-/** Resumen de imputación: total OC vs total imputado (facturas + gastos) y excedente. */
+/**
+ * Resumen de imputación: total OC vs total imputado (facturas + gastos) y
+ * excedente, todo en la moneda de la OC. Una factura en otra moneda se convierte
+ * al TC de la factura (ver invoiceAmountInOrderCurrency); los gastos (siempre en
+ * pesos) al TC de referencia de la OC.
+ */
 export async function getOrderImputationSummary(orderId: string) {
   const { companyId } = await getActionContext();
   if (!companyId) return null;
 
   const order = await prisma.purchase_orders.findFirst({
     where: { id: orderId, company_id: companyId },
-    select: { id: true, total: true },
+    select: { id: true, total: true, currency: true, exchange_rate: true },
   });
   if (!order) return null;
 
-  const [invAgg, expAgg] = await Promise.all([
-    prisma.purchase_invoices.aggregate({
+  const [invoices, expAgg] = await Promise.all([
+    prisma.purchase_invoices.findMany({
       where: { purchase_order_id: orderId, status: { not: 'CANCELLED' } },
-      _sum: { total: true },
+      select: { total: true, currency: true, exchange_rate: true, order_exchange_rate: true },
     }),
     prisma.expenses.aggregate({
       where: { purchase_order_id: orderId, status: { not: 'CANCELLED' } },
@@ -109,12 +132,33 @@ export async function getOrderImputationSummary(orderId: string) {
     }),
   ]);
 
+  const orderRef = { currency: order.currency, exchange_rate: Number(order.exchange_rate) };
   const orderTotal = Number(order.total);
-  const invoicesTotal = Number(invAgg._sum.total ?? 0);
-  const expensesTotal = Number(expAgg._sum.amount ?? 0);
-  const imputedTotal = invoicesTotal + expensesTotal;
+  const invoicesTotal =
+    Math.round(
+      invoices.reduce(
+        (acc, inv) =>
+          acc +
+          invoiceAmountInOrderCurrency(
+            Number(inv.total),
+            {
+              currency: inv.currency ?? BASE_CURRENCY,
+              exchange_rate: Number(inv.exchange_rate ?? 1),
+              order_exchange_rate: inv.order_exchange_rate != null ? Number(inv.order_exchange_rate) : null,
+            },
+            orderRef
+          ),
+        0
+      ) * 100
+    ) / 100;
+  const expensesTotal = sumInOrderCurrency(
+    [{ amount: Number(expAgg._sum.amount ?? 0), currency: BASE_CURRENCY, exchange_rate: 1 }],
+    orderRef
+  );
+  const imputedTotal = Math.round((invoicesTotal + expensesTotal) * 100) / 100;
 
   return {
+    currency: order.currency,
     orderTotal,
     invoicesTotal,
     expensesTotal,
@@ -127,7 +171,17 @@ export async function getOrderImputationSummary(orderId: string) {
 // MUTATIONS — imputación
 // ============================================================
 
-export async function imputeInvoicesToOrder(orderId: string, invoiceIds: string[]) {
+/**
+ * Imputa facturas a la OC. Si la OC está en moneda extranjera y una factura en
+ * pesos, `invoiceRates[id]` es el TC de esa factura (1 USD = ? ARS): se guarda
+ * en `order_exchange_rate` y es el que descuenta el saldo de la OC. Sin un TC
+ * válido (ni ingresado ni ya cargado en la factura) no se imputa.
+ */
+export async function imputeInvoicesToOrder(
+  orderId: string,
+  invoiceIds: string[],
+  invoiceRates: Record<string, number | null | undefined> = {}
+) {
   const { companyId } = await getActionContext();
   if (!companyId) return { error: 'No company selected' };
   if (!invoiceIds?.length) return { error: 'Sin facturas para imputar' };
@@ -139,7 +193,14 @@ export async function imputeInvoicesToOrder(orderId: string, invoiceIds: string[
     // Validar que todas pertenezcan al mismo proveedor y estén libres.
     const invoices = await prisma.purchase_invoices.findMany({
       where: { id: { in: invoiceIds }, company_id: companyId },
-      select: { id: true, supplier_id: true, purchase_order_id: true },
+      select: {
+        id: true,
+        full_number: true,
+        supplier_id: true,
+        purchase_order_id: true,
+        currency: true,
+        order_exchange_rate: true,
+      },
     });
     if (invoices.length !== invoiceIds.length) return { error: 'Alguna factura no existe' };
     const invalidSupplier = invoices.some((i) => i.supplier_id !== order.supplier_id);
@@ -147,10 +208,33 @@ export async function imputeInvoicesToOrder(orderId: string, invoiceIds: string[
     const alreadyImputed = invoices.some((i) => i.purchase_order_id && i.purchase_order_id !== orderId);
     if (alreadyImputed) return { error: 'Alguna factura ya está imputada a otra OC' };
 
-    await prisma.purchase_invoices.updateMany({
-      where: { id: { in: invoiceIds }, company_id: companyId },
-      data: { purchase_order_id: orderId },
-    });
+    const resolved = resolveInvoiceOrderRates(
+      invoices.map((i) => ({
+        id: i.id,
+        full_number: i.full_number,
+        currency: i.currency,
+        order_exchange_rate: i.order_exchange_rate != null ? Number(i.order_exchange_rate) : null,
+      })),
+      order.currency,
+      invoiceRates
+    );
+    if (!resolved.ok) {
+      return {
+        error: `La OC está en ${order.currency}: ingresá el tipo de cambio de ${
+          resolved.missing.length === 1 ? 'la factura' : 'las facturas'
+        } ${resolved.missing.join(', ')}`,
+      };
+    }
+
+    await prisma.$transaction([
+      prisma.purchase_invoices.updateMany({
+        where: { id: { in: invoiceIds }, company_id: companyId },
+        data: { purchase_order_id: orderId },
+      }),
+      ...Object.entries(resolved.rates).map(([id, rate]) =>
+        prisma.purchase_invoices.update({ where: { id }, data: { order_exchange_rate: rate } })
+      ),
+    ]);
 
     await recalcInvoicingStatus(orderId);
 

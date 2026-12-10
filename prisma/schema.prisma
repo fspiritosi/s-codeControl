@@ -1423,6 +1423,21 @@ model trainings {
   new_actions_detail         String?
   validity_months            Int?
 
+  // Versionado (TKT-827). Cada versión es una fila; el grupo de versiones es
+  // root_training_id ?? id. previous_version_id es UNIQUE: una versión tiene a
+  // lo sumo una sucesora, así no hay dos versiones en preparación a la vez.
+  // superseded_at marca el cierre por cambio de versión.
+  version_number             Int                          @default(1)
+  root_training_id           String?                      @db.Uuid
+  previous_version_id        String?                      @unique @db.Uuid
+  superseded_at              DateTime?                    @db.Timestamptz
+  published_at               DateTime?                    @db.Timestamptz
+
+  root_training              trainings?                   @relation("training_root", fields: [root_training_id], references: [id])
+  version_descendants        trainings[]                  @relation("training_root")
+  previous_version           trainings?                   @relation("training_previous_version", fields: [previous_version_id], references: [id])
+  next_version               trainings?                   @relation("training_previous_version")
+
   company                    company                      @relation(fields: [company_id], references: [id])
   instructor                 training_instructors?        @relation(fields: [instructor_id], references: [id])
   closed_by_profile          profile?                     @relation("trainings_closed_by", fields: [closed_by], references: [id])
@@ -2166,6 +2181,12 @@ model purchase_orders {
   payment_conditions     String?
   delivery_address       String?
   delivery_notes         String?
+  /// Moneda de la orden. subtotal, vat_amount, total, las líneas y las cuotas
+  /// están expresados en esta moneda.
+  currency               String                          @default("ARS")
+  /// Tipo de cambio de referencia (ARS por unidad de `currency`) al emitir la
+  /// orden. 1 para ARS. Es el que usan las sumas que convierten a pesos.
+  exchange_rate          Decimal                         @default(1) @db.Decimal(15, 4)
   subtotal               Decimal                         @default(0) @db.Decimal(12, 2)
   vat_amount             Decimal                         @default(0) @db.Decimal(12, 2)
   total                  Decimal                         @default(0) @db.Decimal(12, 2)
@@ -2263,6 +2284,10 @@ model purchase_invoices {
   cae                   String?
   currency              String                            @default("ARS")
   exchange_rate         Decimal                           @default(1) @db.Decimal(12, 4)
+  /// TC (ARS por USD) con el que se convirtieron las líneas de una OC en otra
+  /// moneda; con él la factura descuenta el saldo de la OC. Null si la factura y
+  /// la OC están en la misma moneda o si la factura es anterior a este dato.
+  order_exchange_rate   Decimal?                          @db.Decimal(15, 4)
   subtotal              Decimal                           @default(0) @db.Decimal(12, 2)
   vat_amount            Decimal                           @default(0) @db.Decimal(12, 2)
   other_taxes           Decimal                           @default(0) @db.Decimal(12, 2)
@@ -2490,6 +2515,7 @@ enum payment_method {
   CREDIT_CARD
   ACCOUNT
   DEBIN_CREDIN
+  AUTOMATIC_DEBIT
 }
 
 enum payment_order_status {
@@ -2816,6 +2842,11 @@ model payment_order_items {
   /// y lo que cuadra contra los pagos.
   amount_in_order_currency Decimal @db.Decimal(15, 2)
   discount_pct             Decimal @default(0) @db.Decimal(5, 2)
+  /// Importe que el descuento le condonó al comprobante, EN SU MONEDA (como
+  /// `amount`). La factura queda cancelada por `amount + discount_amount`: sin
+  /// este término una factura pagada con descuento quedaba en pago parcial con
+  /// el descuento como saldo pendiente (TKT-905).
+  discount_amount          Decimal @default(0) @db.Decimal(15, 2)
   /// Pago a cuenta: ítem sin comprobante que genera saldo a favor del proveedor.
   is_on_account            Boolean @default(false)
 

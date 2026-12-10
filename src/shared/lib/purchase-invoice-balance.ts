@@ -35,6 +35,18 @@ export const DEBIT_NOTE_VOUCHER_TYPES = [
 /** Estados de una NC en los que su crédito ya es efectivo (no borrador ni anulada). */
 export const ACTIVE_CREDIT_NOTE_STATUSES = ['CONFIRMED', 'PARTIAL_PAID', 'PAID'] as const;
 
+/**
+ * Estados de una factura de compra emitida en firme: confirmada, y después
+ * pagada en parte o del todo. El pago no la des-factura, así que cuenta para
+ * todo lo que mide lo facturado (estado de facturación de la OC, remitos).
+ * Quedan afuera el borrador y la anulada.
+ */
+export const ISSUED_PURCHASE_INVOICE_STATUSES = ['CONFIRMED', 'PARTIAL_PAID', 'PAID'] as const;
+
+export function isIssuedPurchaseInvoiceStatus(status: string): boolean {
+  return (ISSUED_PURCHASE_INVOICE_STATUSES as readonly string[]).includes(status);
+}
+
 export function isCreditNoteVoucherType(voucherType: string): boolean {
   return (CREDIT_NOTE_VOUCHER_TYPES as readonly string[]).includes(voucherType);
 }
@@ -59,6 +71,15 @@ interface PurchaseCoverageInput {
   creditNotes: number;
   /** Saldo a favor del proveedor imputado a esta factura. */
   creditApplied?: number;
+}
+
+/**
+ * Lo que una OP pagada canceló de un comprobante: lo pagado más lo que el
+ * descuento condonó (TKT-905). Recibe un ítem, o el `_sum` de un
+ * aggregate/groupBy de `payment_order_items`, con `amount` y `discount_amount`.
+ */
+export function paidWithDiscount(sum: { amount?: unknown; discount_amount?: unknown }): number {
+  return Number(sum.amount ?? 0) + Number(sum.discount_amount ?? 0);
 }
 
 const coverageOf = (i: PurchaseCoverageInput) => i.paid + i.creditNotes + (i.creditApplied ?? 0);

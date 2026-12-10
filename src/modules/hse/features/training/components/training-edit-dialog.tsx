@@ -27,10 +27,10 @@ import {
   updateTraining,
   updateTrainingRecordFields,
 } from '../actions.server';
+import type { TrainingInstructor } from '../shared/instructors';
 import { EMPTY_TRAINING_RECORD, type TrainingRecordData } from '../shared/record-fields';
 import { TrainingRecordFields } from './TrainingRecordFields';
 
-type Instructor = { id: string; full_name: string; position: string | null };
 
 interface TrainingEditDialogProps {
   training: Awaited<ReturnType<typeof fetchTrainingById>>;
@@ -53,11 +53,11 @@ export function TrainingEditDialog({ training, allTags, open, onOpenChange, sele
 
   // Datos del acta de registro (tsk-540)
   const [record, setRecord] = useState<TrainingRecordData>(EMPTY_TRAINING_RECORD);
-  const [instructors, setInstructors] = useState<Instructor[]>([]);
+  const [instructors, setInstructors] = useState<TrainingInstructor[]>([]);
 
   useEffect(() => {
     if (!open || !training?.id) return;
-    fetchTrainingInstructors().then((data) => setInstructors(data as Instructor[]));
+    fetchTrainingInstructors().then((data) => setInstructors(data));
     fetchTrainingRecordFields(training.id).then((data) => setRecord(data ?? EMPTY_TRAINING_RECORD));
   }, [open, training?.id]);
 
@@ -90,19 +90,27 @@ export function TrainingEditDialog({ training, allTags, open, onOpenChange, sele
         return;
       }
 
-      await toast.promise(
-        updateTraining(training?.id || '', {
-          title: formData.title,
-          description: formData.description,
-          status: formData.status,
-          tags: formData.tags,
-        }),
-        {
-          loading: 'Actualizando capacitación...',
-          success: 'Capacitación actualizada correctamente',
-          error: 'Error al actualizar la capacitación',
-        }
-      );
+      // updateTraining no lanza: devuelve { success: false, error }. Publicar una
+      // versión nueva puede fallar acá (TKT-827), así que se convierte en
+      // rechazo para que el toast no muestre éxito.
+      await toast
+        .promise(
+          updateTraining(training?.id || '', {
+            title: formData.title,
+            description: formData.description,
+            status: formData.status,
+            tags: formData.tags,
+          }).then((result) => {
+            if (!result.success) throw new Error(('error' in result && result.error) || undefined);
+            return result;
+          }),
+          {
+            loading: 'Actualizando capacitación...',
+            success: 'Capacitación actualizada correctamente',
+            error: (err: Error) => err.message || 'Error al actualizar la capacitación',
+          }
+        )
+        .unwrap();
 
       onOpenChange(false);
     } catch (error) {

@@ -1,4 +1,6 @@
 import { prisma } from '@/shared/lib/prisma';
+import { BASE_CURRENCY, invoiceAmountInOrderCurrency } from '@/shared/lib/currency-conversion';
+import { ISSUED_PURCHASE_INVOICE_STATUSES } from '@/shared/lib/purchase-invoice-balance';
 
 /**
  * Recálculo unificado del estado de facturación (invoicing_status) de una OC.
@@ -8,7 +10,9 @@ import { prisma } from '@/shared/lib/prisma';
  * facturas), que diferían en criterio y dejaban OCs con estado incorrecto.
  *
  * Criterios (fix tsk-478):
- *  - Solo cuentan facturas CONFIRMED (las DRAFT no mueven el estado — decisión de negocio).
+ *  - Solo cuentan facturas emitidas: CONFIRMED, PARTIAL_PAID y PAID (las DRAFT no mueven
+ *    el estado — decisión de negocio). Pagar una factura no la des-factura: antes se
+ *    filtraba solo CONFIRMED y una OC pagada volvía a NOT_INVOICED al recalcular.
  *  - Considera el vínculo por CABECERA (purchase_order_id) Y por LÍNEA
  *    (purchase_invoice_lines.purchase_order_line_id). Antes el confirm solo miraba
  *    las líneas, por lo que una factura ligada solo por cabecera dejaba la OC en NOT_INVOICED.
@@ -24,26 +28,31 @@ const EPS = 0.01;
 export type InvoicingStatus = 'NOT_INVOICED' | 'PARTIALLY_INVOICED' | 'FULLY_INVOICED';
 
 export async function recalcInvoicingStatus(orderId: string): Promise<InvoicingStatus | null> {
-  const [order, lines, invoicedAgg, confirmedInvoiceLines] = await Promise.all([
-    prisma.purchase_orders.findUnique({ where: { id: orderId }, select: { total: true } }),
+  const [order, lines, invoicedRows, confirmedInvoiceLines] = await Promise.all([
+    prisma.purchase_orders.findUnique({
+      where: { id: orderId },
+      select: { total: true, currency: true, exchange_rate: true },
+    }),
     prisma.purchase_order_lines.findMany({
       where: { order_id: orderId },
       select: { id: true, quantity: true, invoiced_qty: true },
     }),
-    prisma.purchase_invoices.aggregate({
+    // Sin aggregate: cada factura puede estar en otra moneda que la OC y hay que
+    // convertirla antes de sumar.
+    prisma.purchase_invoices.findMany({
       where: {
-        status: 'CONFIRMED',
+        status: { in: [...ISSUED_PURCHASE_INVOICE_STATUSES] },
         OR: [
           { purchase_order_id: orderId },
           { lines: { some: { purchase_order_line: { order_id: orderId } } } },
         ],
       },
-      _sum: { total: true },
+      select: { total: true, currency: true, exchange_rate: true, order_exchange_rate: true },
     }),
     prisma.purchase_invoice_lines.findMany({
       where: {
         purchase_order_line: { order_id: orderId },
-        invoice: { status: 'CONFIRMED' },
+        invoice: { status: { in: [...ISSUED_PURCHASE_INVOICE_STATUSES] } },
       },
       select: { purchase_order_line_id: true, quantity: true },
     }),
@@ -52,9 +61,23 @@ export async function recalcInvoicingStatus(orderId: string): Promise<InvoicingS
   if (!order) return null;
 
   const orderTotal = Number(order.total ?? 0);
-  const invoicedTotal = Number(invoicedAgg._sum.total ?? 0);
+  const orderRef = { currency: order.currency, exchange_rate: Number(order.exchange_rate) };
+  const invoicedTotal = invoicedRows.reduce(
+    (acc, inv) =>
+      acc +
+      invoiceAmountInOrderCurrency(
+        Number(inv.total),
+        {
+          currency: inv.currency ?? BASE_CURRENCY,
+          exchange_rate: Number(inv.exchange_rate ?? 1),
+          order_exchange_rate: inv.order_exchange_rate != null ? Number(inv.order_exchange_rate) : null,
+        },
+        orderRef
+      ),
+    0
+  );
 
-  // Cantidad facturada (confirmada) acumulada por línea de OC, desde la fuente.
+  // Cantidad facturada (facturas emitidas) acumulada por línea de OC, desde la fuente.
   const qtyByLine = new Map<string, number>();
   for (const il of confirmedInvoiceLines) {
     if (!il.purchase_order_line_id) continue;

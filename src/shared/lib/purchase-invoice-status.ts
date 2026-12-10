@@ -3,6 +3,7 @@ import {
   ACTIVE_CREDIT_NOTE_STATUSES,
   derivePurchaseInvoiceStatus,
   isCreditNoteVoucherType,
+  paidWithDiscount,
 } from '@/shared/lib/purchase-invoice-balance';
 
 /**
@@ -123,7 +124,7 @@ export async function recalcPurchaseInvoiceStatus(
   const [paidAgg, creditByInvoice, appliedCreditByInvoice] = await Promise.all([
     client.payment_order_items.aggregate({
       where: { invoice_id: invoiceId, payment_order: { status: 'PAID' } },
-      _sum: { amount: true },
+      _sum: { amount: true, discount_amount: true },
     }),
     getCreditNoteAmountsByInvoice([invoiceId], client),
     getAppliedCreditByInvoice([invoiceId], client),
@@ -131,7 +132,7 @@ export async function recalcPurchaseInvoiceStatus(
 
   const newStatus = derivePurchaseInvoiceStatus({
     total: Number(invoice.total),
-    paid: Number(paidAgg._sum.amount ?? 0),
+    paid: paidWithDiscount(paidAgg._sum),
     creditNotes: creditByInvoice.get(invoiceId) ?? 0,
     creditApplied: appliedCreditByInvoice.get(invoiceId) ?? 0,
   });
@@ -181,15 +182,18 @@ export async function recalcPurchaseInvoiceStatusMany(
     client.payment_order_items.groupBy({
       by: ['invoice_id'],
       where: { invoice_id: { in: targetIds }, payment_order: { status: 'PAID' } },
-      _sum: { amount: true },
+      _sum: { amount: true, discount_amount: true },
     }),
     getCreditNoteAmountsByInvoice(targetIds, client),
     getAppliedCreditByInvoice(targetIds, client),
   ]);
 
   const paidByInvoice = new Map<string, number>();
-  for (const g of paidGroups as { invoice_id: string | null; _sum: { amount: unknown } }[]) {
-    if (g.invoice_id) paidByInvoice.set(g.invoice_id, Number(g._sum.amount ?? 0));
+  for (const g of paidGroups as {
+    invoice_id: string | null;
+    _sum: { amount: unknown; discount_amount: unknown };
+  }[]) {
+    if (g.invoice_id) paidByInvoice.set(g.invoice_id, paidWithDiscount(g._sum));
   }
 
   // Agrupar por estado destino: como mucho un updateMany por estado, en lugar

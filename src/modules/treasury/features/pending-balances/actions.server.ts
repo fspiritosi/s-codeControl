@@ -78,6 +78,7 @@ export async function listPendingInvoices(
       payment_order_items: {
         select: {
           amount: true,
+          discount_amount: true,
           payment_order: {
             select: { id: true, full_number: true, status: true, scheduled_payment_date: true, created_at: true },
           },
@@ -106,7 +107,8 @@ export async function listPendingInvoices(
       const op = item.payment_order;
       if (!op) continue;
       if (op.status === 'PAID') {
-        paid += Number(item.amount);
+        // Lo condonado por descuento también deja de deberse (TKT-905).
+        paid += Number(item.amount) + Number(item.discount_amount);
       } else if (op.status === 'DRAFT' || op.status === 'CONFIRMED') {
         if (
           !latestActiveOp ||

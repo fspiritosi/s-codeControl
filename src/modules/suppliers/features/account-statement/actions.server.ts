@@ -5,6 +5,7 @@ import { getActionContext } from '@/shared/lib/server-action-context';
 import {
   buildSupplierAccountRows,
   computePurchaseOutstanding,
+  paidWithDiscount,
 } from '@/shared/lib/purchase-invoice-balance';
 import { getAppliedCreditByInvoice } from '@/shared/lib/purchase-invoice-status';
 import { BASE_CURRENCY, convertAmount } from '@/shared/lib/currency-conversion';
@@ -34,9 +35,12 @@ export interface InvoicesSummary {
 }
 
 export interface PurchaseOrdersSummary {
+  /** En pesos: las OC en dólares van convertidas a su TC de referencia. */
   totalAmount: number;
   countByStatus: Record<string, number>;
   total: number;
+  /** Hay OC en moneda extranjera: la UI aclara que el total está convertido. */
+  hasForeignCurrency: boolean;
 }
 
 export interface ReceivingNotesSummary {
@@ -113,7 +117,7 @@ export async function getSupplierInvoices(supplierId: string) {
         },
         invoice_id: { not: null },
       },
-      _sum: { amount: true },
+      _sum: { amount: true, discount_amount: true },
     }),
     // Imputaciones de NC del proveedor, con el comprobante destino para poder
     // mostrar en la fila de la NC contra qué se aplicó.
@@ -132,7 +136,8 @@ export async function getSupplierInvoices(supplierId: string) {
   const paidByInvoice = new Map<string, number>();
   for (const row of paidAggByInvoice) {
     if (row.invoice_id) {
-      paidByInvoice.set(row.invoice_id, Number(row._sum.amount ?? 0));
+      // Lo condonado por descuento cancela la factura igual que lo pagado (TKT-905).
+      paidByInvoice.set(row.invoice_id, paidWithDiscount(row._sum));
     }
   }
 
@@ -194,33 +199,50 @@ export async function getSupplierPurchaseOrders(supplierId: string) {
       issue_date: true,
       expected_delivery_date: true,
       total: true,
+      currency: true,
+      exchange_rate: true,
       status: true,
       invoicing_status: true,
     },
     orderBy: { issue_date: 'desc' },
   });
 
-  const rows = data.map((po) => ({
-    id: po.id,
-    full_number: po.full_number,
-    issue_date: po.issue_date,
-    expected_delivery_date: po.expected_delivery_date,
-    total: Number(po.total),
-    status: po.status as string,
-    invoicing_status: po.invoicing_status as string,
-  }));
+  const rows = data.map((po) => {
+    const total = Number(po.total);
+    const currency = po.currency ?? BASE_CURRENCY;
+    return {
+      id: po.id,
+      full_number: po.full_number,
+      issue_date: po.issue_date,
+      expected_delivery_date: po.expected_delivery_date,
+      total,
+      currency,
+      /** `total` convertido a pesos con el TC de referencia de la OC. */
+      total_in_base: convertAmount({
+        amount: total,
+        from: currency,
+        to: BASE_CURRENCY,
+        rate: Number(po.exchange_rate ?? 1),
+      }),
+      status: po.status as string,
+      invoicing_status: po.invoicing_status as string,
+    };
+  });
 
   const countByStatus: Record<string, number> = {};
   let totalAmount = 0;
+  let hasForeignCurrency = false;
   for (const r of rows) {
     countByStatus[r.status] = (countByStatus[r.status] ?? 0) + 1;
-    if (r.status !== 'CANCELLED') totalAmount += r.total;
+    if (r.currency !== BASE_CURRENCY) hasForeignCurrency = true;
+    if (r.status !== 'CANCELLED') totalAmount += r.total_in_base;
   }
 
   const summary: PurchaseOrdersSummary = {
     totalAmount: Math.round(totalAmount * 100) / 100,
     countByStatus,
     total: rows.length,
+    hasForeignCurrency,
   };
 
   return { rows, summary };
@@ -408,7 +430,7 @@ export async function getSupplierExpenses(supplierId: string) {
       category: { select: { name: true } },
       payment_order_items: {
         where: { payment_order: { status: 'PAID' } },
-        select: { amount: true },
+        select: { amount: true, discount_amount: true },
       },
     },
     orderBy: { date: 'desc' },
@@ -416,7 +438,7 @@ export async function getSupplierExpenses(supplierId: string) {
 
   const rows = data.map((exp) => {
     const total = Number(exp.amount);
-    const paid = exp.payment_order_items.reduce((acc, i) => acc + Number(i.amount), 0);
+    const paid = exp.payment_order_items.reduce((acc, i) => acc + paidWithDiscount(i), 0);
     return {
       id: exp.id,
       full_number: exp.full_number,

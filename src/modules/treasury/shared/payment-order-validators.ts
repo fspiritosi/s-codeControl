@@ -20,12 +20,28 @@ export const paymentOrderItemSchema = z
       .positive('El tipo de cambio debe ser mayor a 0')
       .optional()
       .default(1),
+    /**
+     * TC propio de la línea. Vacío = usa el de la orden. Sirve cuando cada
+     * factura en otra moneda se paga a un tipo de cambio distinto.
+     */
+    rate_override: z.coerce
+      .number()
+      .positive('El tipo de cambio de la línea debe ser mayor a 0')
+      .optional()
+      .nullable(),
     discount_pct: z.coerce
       .number()
       .min(0, 'El descuento no puede ser negativo')
       .max(100, 'El descuento no puede superar 100%')
       .optional()
       .default(0),
+    /**
+     * Saldo del comprobante sobre el que se aplicó el descuento, en su moneda.
+     * Con él el servidor guarda cuánto condonó el descuento (TKT-905); si falta
+     * o no cuadra con `amount`, lo reconstruye desde el % (ver
+     * `discountAmountsByLine`).
+     */
+    base_amount: z.coerce.number().nonnegative().optional().nullable(),
     /** Pago a cuenta: sin comprobante, genera saldo a favor del proveedor. */
     is_on_account: z.boolean().optional().default(false),
   })
@@ -60,6 +76,7 @@ export const paymentOrderPaymentSchema = z
       'CREDIT_CARD',
       'ACCOUNT',
       'DEBIN_CREDIN',
+      'AUTOMATIC_DEBIT',
     ]),
     amount: amountString.refine((v) => parseFloat(v) > 0, 'Debe ser mayor a 0'),
     cash_register_id: z.string().uuid().optional().nullable(),
@@ -81,13 +98,18 @@ export const paymentOrderPaymentSchema = z
       });
     }
     if (
-      ['TRANSFER', 'DEBIT_CARD', 'CREDIT_CARD', 'DEBIN_CREDIN'].includes(data.payment_method) &&
+      ['TRANSFER', 'DEBIT_CARD', 'CREDIT_CARD', 'DEBIN_CREDIN', 'AUTOMATIC_DEBIT'].includes(
+        data.payment_method
+      ) &&
       !data.bank_account_id
     ) {
       ctx.addIssue({
         code: 'custom',
         path: ['bank_account_id'],
-        message: 'Seleccioná la cuenta bancaria',
+        message:
+          data.payment_method === 'AUTOMATIC_DEBIT'
+            ? 'Seleccioná la cuenta de la que se debita'
+            : 'Seleccioná la cuenta bancaria',
       });
     }
     if (data.payment_method === 'CHECK') {
@@ -172,7 +194,11 @@ export const paymentOrderSchema = z
       // mezclaría dólares con pesos (tsk-576).
       const order = { currency: data.currency ?? 'ARS', exchange_rate: data.exchange_rate ?? 1 };
       const itemsTotal = data.items.reduce((acc, i) => {
-        const item = { currency: i.currency ?? 'ARS', exchange_rate: i.exchange_rate ?? 1 };
+        const item = {
+          currency: i.currency ?? 'ARS',
+          exchange_rate: i.exchange_rate ?? 1,
+          rate_override: i.rate_override ?? null,
+        };
         return (
           acc +
           convertAmount({
@@ -256,7 +282,11 @@ export const paymentOrderSchema = z
       }
     });
     data.items.forEach((i, index) => {
-      const item = { currency: i.currency ?? 'ARS', exchange_rate: i.exchange_rate ?? 1 };
+      const item = {
+          currency: i.currency ?? 'ARS',
+          exchange_rate: i.exchange_rate ?? 1,
+          rate_override: i.rate_override ?? null,
+        };
       if (item.currency === order.currency) return;
       // El rate puede venir de la factura o, si la factura está en pesos y la
       // orden en dólares, de la propia orden.
@@ -272,7 +302,11 @@ export const paymentOrderSchema = z
     // Una orden sin pagos solo se justifica si no queda nada por transferir.
     if (data.payments.length === 0) {
       const itemsTotal = data.items.reduce((acc, i) => {
-        const item = { currency: i.currency ?? 'ARS', exchange_rate: i.exchange_rate ?? 1 };
+        const item = {
+          currency: i.currency ?? 'ARS',
+          exchange_rate: i.exchange_rate ?? 1,
+          rate_override: i.rate_override ?? null,
+        };
         return (
           acc +
           convertAmount({

@@ -13,6 +13,7 @@ const PAYMENT_METHOD_LABELS: Record<string, string> = {
   CREDIT_CARD: 'Tarjeta de crédito',
   ACCOUNT: 'Cuenta corriente',
   DEBIN_CREDIN: 'DEBIN/CREDIN',
+  AUTOMATIC_DEBIT: 'Débito automático',
 };
 
 function fmtDate(d: Date | string | null | undefined): string {

@@ -85,6 +85,7 @@ export default async function InvoiceDetailPage({ params }: { params: Promise<{ 
       date: it.payment_order!.date,
       status: it.payment_order!.status as keyof typeof PAYMENT_ORDER_STATUS_LABELS,
       appliedAmount: Number(it.amount),
+      discountAmount: Number(it.discount_amount),
     }))
     .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
 
@@ -154,6 +155,12 @@ export default async function InvoiceDetailPage({ params }: { params: Promise<{ 
             {invoice.currency !== 'ARS' && (
               <CardDescription className="mt-1">
                 = ${(Number(invoice.total) * Number(invoice.exchange_rate)).toFixed(2)} ARS
+              </CardDescription>
+            )}
+            {invoice.currency === 'ARS' && invoice.order_exchange_rate != null && (
+              <CardDescription className="mt-1">
+                OC en USD convertida a TC {Number(invoice.order_exchange_rate).toFixed(2)} = US${' '}
+                {(Number(invoice.total) / Number(invoice.order_exchange_rate)).toFixed(2)}
               </CardDescription>
             )}
           </CardHeader>
@@ -397,6 +404,11 @@ export default async function InvoiceDetailPage({ params }: { params: Promise<{ 
                       </TableCell>
                       <TableCell className="text-right font-mono">
                         ${po.appliedAmount.toFixed(2)}
+                        {po.discountAmount > 0 && (
+                          <div className="text-xs text-muted-foreground">
+                            + ${po.discountAmount.toFixed(2)} de descuento
+                          </div>
+                        )}
                       </TableCell>
                       <TableCell className="text-right">
                         <Button variant="ghost" size="sm" asChild>

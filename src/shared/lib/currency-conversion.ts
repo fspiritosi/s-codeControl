@@ -65,23 +65,34 @@ export function isValidExchangeRate(rate: unknown): rate is number {
 /**
  * Tipo de cambio que hay que aplicarle realmente a un ítem.
  *
- * El rate sale de la factura, pero una factura EN PESOS trae rate = 1, que no
- * alcanza para convertirla cuando la orden está en dólares. En ese caso el rate
- * lo aporta la orden. Los tres casos:
+ * Una factura en dólares se puede pagar en pesos al tipo de cambio del día del
+ * pago, no al de la factura: ese TC lo carga la orden. Y como cada factura puede
+ * haberse pactado a un TC distinto, la línea puede traer el suyo
+ * (`rate_override`), que le gana al de la orden. Los casos, en orden:
  *
- *   ítem y orden en la misma moneda        -> 1 (no se convierte)
- *   ítem en moneda extranjera              -> el de la factura
- *   ítem en la base, orden en extranjera   -> el de la orden
+ *   ítem y orden en la misma moneda          -> 1 (no se convierte)
+ *   la línea trae su propio TC               -> el de la línea
+ *   monedas distintas, la orden trae TC      -> el de la orden (día del pago)
+ *   monedas distintas, la orden no trae TC   -> el de la factura
+ *
+ * El último caso son las OP en pesos anteriores a este cambio: se guardaron con
+ * TC 1 y se convirtieron con el de la factura, y así tienen que seguir.
  */
 export function effectiveRate(
-  item: { currency: string; exchange_rate: number },
+  item: { currency: string; exchange_rate: number; rate_override?: number | null },
   order: { currency: string; exchange_rate: number }
 ): number {
   if (item.currency === order.currency) return 1;
+  if (isValidExchangeRate(item.rate_override) && item.rate_override > 1) {
+    return item.rate_override;
+  }
+  if (isValidExchangeRate(order.exchange_rate) && order.exchange_rate > 1) {
+    return order.exchange_rate;
+  }
   if (item.currency !== BASE_CURRENCY && isValidExchangeRate(item.exchange_rate) && item.exchange_rate > 1) {
     return item.exchange_rate;
   }
-  return isValidExchangeRate(order.exchange_rate) ? order.exchange_rate : 1;
+  return 1;
 }
 
 /**
@@ -97,7 +108,7 @@ export function needsExchangeRate(itemCurrency: string, orderCurrency: string): 
  * Es la única suma válida: sumar `amount` mezclaría monedas.
  */
 export function sumInOrderCurrency(
-  items: Array<{ amount: number; currency: string; exchange_rate: number }>,
+  items: Array<{ amount: number; currency: string; exchange_rate: number; rate_override?: number | null }>,
   order: { currency: string; exchange_rate: number }
 ): number {
   return round2(
@@ -113,4 +124,64 @@ export function sumInOrderCurrency(
       0
     )
   );
+}
+
+/**
+ * Una factura necesita su propio TC hacia la OC cuando está en pesos y la OC en
+ * moneda extranjera: el proveedor factura en pesos al cambio de la fecha de la
+ * factura, y ese TC es el que descuenta el saldo de la OC. Al revés (factura en
+ * USD, OC en pesos) alcanza con el `exchange_rate` propio de la factura.
+ */
+export function invoiceNeedsOrderRate(invoiceCurrency: string | null | undefined, orderCurrency: string): boolean {
+  return (invoiceCurrency || BASE_CURRENCY) === BASE_CURRENCY && orderCurrency !== BASE_CURRENCY;
+}
+
+/**
+ * Decide el `order_exchange_rate` que queda en cada factura al imputarla a una
+ * OC. Solo devuelve las que lo necesitan (ver `invoiceNeedsOrderRate`): el TC
+ * ingresado manda; si no hay uno válido se conserva el que ya tenía la factura.
+ * Si alguna queda sin TC válido falla con sus números, para no imputar pesos
+ * como si fueran dólares.
+ */
+export function resolveInvoiceOrderRates(
+  invoices: Array<{ id: string; full_number: string; currency: string | null; order_exchange_rate: number | null }>,
+  orderCurrency: string,
+  provided: Record<string, number | null | undefined>
+): { ok: true; rates: Record<string, number> } | { ok: false; missing: string[] } {
+  const rates: Record<string, number> = {};
+  const missing: string[] = [];
+  const valid = (n: unknown): n is number => isValidExchangeRate(n) && Number(n) > 1;
+
+  for (const inv of invoices) {
+    if (!invoiceNeedsOrderRate(inv.currency, orderCurrency)) continue;
+    const input = provided[inv.id];
+    if (valid(input)) rates[inv.id] = Number(input);
+    else if (valid(inv.order_exchange_rate)) rates[inv.id] = Number(inv.order_exchange_rate);
+    else missing.push(inv.full_number);
+  }
+
+  return missing.length > 0 ? { ok: false, missing } : { ok: true, rates };
+}
+
+/**
+ * Importe de una factura de compra expresado en la moneda de su OC: es lo que la
+ * factura le descuenta al saldo (en montos) de la orden.
+ *
+ * El TC sale de la factura, porque el proveedor factura al cambio de su fecha:
+ *   misma moneda                      -> el importe tal cual
+ *   factura en USD, OC en pesos       -> `exchange_rate` de la factura
+ *   factura en pesos, OC en USD       -> `order_exchange_rate` de la factura
+ * Si la factura no trae TC (facturas cargadas antes de guardarlo), se usa el TC
+ * de referencia de la OC.
+ */
+export function invoiceAmountInOrderCurrency(
+  amount: number,
+  invoice: { currency: string; exchange_rate: number; order_exchange_rate?: number | null },
+  order: { currency: string; exchange_rate: number }
+): number {
+  if (invoice.currency === order.currency) return round2(amount);
+  const invoiceRate =
+    invoice.currency === BASE_CURRENCY ? Number(invoice.order_exchange_rate) : Number(invoice.exchange_rate);
+  const rate = isValidExchangeRate(invoiceRate) && invoiceRate > 1 ? invoiceRate : order.exchange_rate;
+  return convertAmount({ amount, from: invoice.currency, to: order.currency, rate });
 }

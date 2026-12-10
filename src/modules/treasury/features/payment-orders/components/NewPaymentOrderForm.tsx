@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState, useTransition } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { formatDateUTC } from '@/shared/lib/utils/formatters';
@@ -19,6 +19,8 @@ import {
   SelectValue,
 } from '@/shared/components/ui/select';
 import { SearchableSelect } from '@/shared/components/ui/searchable-select';
+import { SupplierCuitHint } from '@/shared/components/common/SupplierCuitHint';
+import { supplierOption } from '@/shared/lib/cuit';
 import {
   Card,
   CardContent,
@@ -51,6 +53,13 @@ import {
   effectiveRate,
   SUPPORTED_CURRENCIES,
 } from '@/shared/lib/currency-conversion';
+import { getLatestExchangeRate } from '@/shared/actions/exchange-rates';
+import {
+  creditSharesByLine,
+  discountedAmounts,
+  reconstructBases,
+  type DiscountLine,
+} from '../../../shared/payment-order-discount';
 import { CheckPaymentField } from './CheckPaymentField';
 import { formatCbu } from './CopyableCbu';
 
@@ -119,6 +128,11 @@ interface ItemDraft {
   currency: string;
   /** Tipo de cambio del comprobante, usado para convertir a la moneda de la OP. */
   exchange_rate: number;
+  /**
+   * TC propio de la línea, como texto del input. Vacío = usa el TC de la orden.
+   * Cada factura en otra moneda puede pagarse a un tipo de cambio distinto.
+   */
+  rate_override: string;
   // Importe base (saldo de la factura/gasto) antes de aplicar el descuento.
   base_amount: string;
   // % de descuento aplicado a esta línea (0-100). El amount ya es el neto.
@@ -297,6 +311,147 @@ function netFromDiscount(baseAmount: string, discountPct: string): string {
   return net.toFixed(2);
 }
 
+type ToOrderCurrency = (
+  amount: number,
+  item: Pick<ItemDraft, 'currency' | 'exchange_rate'> & { rate_override?: string }
+) => number;
+
+/** Convierte importes de una línea o una NC a la moneda de la orden (tsk-576). */
+function makeToOrderCurrency(orderCurrency: string, orderExchangeRate: number): ToOrderCurrency {
+  return (amount, item) =>
+    convertAmount({
+      amount,
+      from: item.currency,
+      to: orderCurrency,
+      rate: effectiveRate(
+        {
+          currency: item.currency,
+          exchange_rate: item.exchange_rate,
+          rate_override: parseFloat(item.rate_override ?? '') || null,
+        },
+        { currency: orderCurrency, exchange_rate: orderExchangeRate }
+      ),
+    });
+}
+
+/** Factor de la moneda de la línea a la de la orden, sin redondeo. */
+function lineToOrderRate(item: ItemDraft, orderCurrency: string, orderExchangeRate: number) {
+  const rate = effectiveRate(
+    {
+      currency: item.currency,
+      exchange_rate: item.exchange_rate,
+      rate_override: parseFloat(item.rate_override ?? '') || null,
+    },
+    { currency: orderCurrency, exchange_rate: orderExchangeRate }
+  );
+  if (item.currency === orderCurrency || !(rate > 0)) return 1;
+  if (orderCurrency === BASE_CURRENCY) return rate;
+  if (item.currency === BASE_CURRENCY) return 1 / rate;
+  return 1;
+}
+
+/** Créditos de NC convertidos a la moneda de la orden. */
+function creditsInOrderCurrency(credits: CreditDraft[], toOrder: ToOrderCurrency): number {
+  return credits.reduce(
+    (acc, c) =>
+      acc +
+      toOrder(parseFloat(c.amount) || 0, { currency: c.currency, exchange_rate: c.exchange_rate }),
+    0
+  );
+}
+
+/**
+ * Líneas para el cálculo del descuento: el importe sale de la base menos la
+ * parte de NC de la orden que le toca, y sobre eso el % (ver payment-order-discount).
+ */
+function toDiscountLines(
+  items: ItemDraft[],
+  orderCurrency: string,
+  orderExchangeRate: number
+): DiscountLine[] {
+  return items.map((i) => ({
+    base: parseFloat(i.base_amount) || 0,
+    discountPct: parseFloat(i.discount_pct) || 0,
+    toOrderRate: lineToOrderRate(i, orderCurrency, orderExchangeRate),
+    isOnAccount: i.is_on_account,
+  }));
+}
+
+/**
+ * TC propio de una línea ya guardada, como texto para el input.
+ *
+ * La línea guarda el TC que se le aplicó. Si está en otra moneda que la orden y
+ * ese TC no es el de la orden, era propio de la línea: una factura con su TC, o
+ * una OP anterior al TC del día, que se convirtió con el de cada factura.
+ */
+function storedRateOverride(
+  item: { currency?: string | null; exchange_rate?: number | null },
+  order: { currency?: string | null; exchange_rate?: number | null }
+): string {
+  const itemCurrency = item.currency ?? BASE_CURRENCY;
+  const orderCurrency = order.currency ?? BASE_CURRENCY;
+  const itemRate = item.exchange_rate ?? 1;
+  if (itemCurrency === orderCurrency || !(itemRate > 1)) return '';
+  if (Math.abs(itemRate - (order.exchange_rate ?? 1)) < 0.00005) return '';
+  return String(itemRate);
+}
+
+/**
+ * TC de una línea en otra moneda que la orden. Vacío usa el de la orden, que se
+ * muestra como placeholder; el de la factura se ofrece con un clic.
+ */
+function ItemRateCell({
+  value,
+  orderRate,
+  invoiceRate,
+  onChange,
+}: {
+  value: string;
+  orderRate: number;
+  invoiceRate: number | null;
+  onChange: (rate: string) => void;
+}) {
+  const hasOwnRate = parseFloat(value) > 1;
+  const invoiceRateApplied = invoiceRate !== null && parseFloat(value) === invoiceRate;
+  return (
+    <div className="space-y-1">
+      <Input
+        type="number"
+        step="0.0001"
+        min="0"
+        value={value}
+        placeholder={orderRate > 1 ? String(orderRate) : 'TC'}
+        onChange={(e) => onChange(e.target.value)}
+        className="text-right font-mono"
+        aria-label="Tipo de cambio de la línea"
+      />
+      <p className="text-[11px] text-muted-foreground">
+        {hasOwnRate ? (
+          <button type="button" className="underline" onClick={() => onChange('')}>
+            Usar el de la orden
+          </button>
+        ) : orderRate > 1 ? (
+          'Usa el de la orden'
+        ) : (
+          'Falta el tipo de cambio'
+        )}
+        {invoiceRate !== null && !invoiceRateApplied && (
+          <>
+            {' · '}
+            <button
+              type="button"
+              className="underline"
+              onClick={() => onChange(String(invoiceRate))}
+            >
+              Factura: {invoiceRate}
+            </button>
+          </>
+        )}
+      </p>
+    </div>
+  );
+}
+
 function emptyPayment(): PaymentDraft {
   return {
     payment_method: 'CASH',
@@ -358,9 +513,9 @@ export function NewPaymentOrderForm({
   const [orderCurrency, setOrderCurrency] = useState<string>(
     initialData?.currency ?? BASE_CURRENCY
   );
-  // Tipo de cambio de la orden. Solo hace falta cuando la orden está en moneda
-  // extranjera y hay comprobantes en pesos: una factura en pesos trae rate 1 y
-  // no alcanza para convertirla (tsk-576).
+  // Tipo de cambio del día del pago. Hace falta siempre que haya comprobantes en
+  // otra moneda que la orden: una factura en dólares pagada en pesos se convierte
+  // a este TC, no al de la factura.
   const [orderExchangeRate, setOrderExchangeRate] = useState<number>(
     initialData?.exchange_rate ?? 1
   );
@@ -406,25 +561,42 @@ export function NewPaymentOrderForm({
   }, [pendingExpenses, expenseCategoryFilter, expenseDueDateFilter]);
 
   const [globalDiscount, setGlobalDiscount] = useState('0');
-  const [items, setItems] = useState<ItemDraft[]>(
-    initialData?.items?.map((i) => {
+  const [items, setItems] = useState<ItemDraft[]>(() => {
+    if (!initialData?.items) return [];
+    const initCurrency = initialData.currency ?? BASE_CURRENCY;
+    const initRate = initialData.exchange_rate ?? 1;
+    const drafts: ItemDraft[] = initialData.items.map((i) => {
       const disc = i.discount_pct ?? 0;
-      const amt = parseFloat(i.amount) || 0;
-      // Reconstruye el importe base a partir del neto guardado y el % de descuento.
-      const base = disc > 0 && disc < 100 ? amt / (1 - disc / 100) : amt;
       return {
         invoice_id: i.invoice_id,
         expense_id: i.expense_id,
         invoice_label: i.invoice_label,
         amount: i.amount,
-        base_amount: (Math.round(base * 100) / 100).toFixed(2),
+        base_amount: i.amount,
         discount_pct: disc ? String(disc) : '0',
         currency: i.currency ?? BASE_CURRENCY,
         exchange_rate: i.exchange_rate ?? 1,
+        // El TC guardado en la línea es el que se le aplicó. Si no coincide con
+        // el de la orden, la línea tenía el suyo (o es una OP vieja convertida
+        // con el de cada factura): se muestra como TC propio.
+        rate_override: storedRateOverride(i, initialData),
         is_on_account: i.is_on_account ?? false,
       };
-    }) ?? []
-  );
+    });
+    // Reconstruye la base de cada línea a partir del importe guardado, el % y
+    // los créditos de NC de la orden.
+    const bases = reconstructBases(
+      toDiscountLines(drafts, initCurrency, initRate).map((l, idx) => ({
+        ...l,
+        amount: parseFloat(drafts[idx].amount) || 0,
+      })),
+      creditsInOrderCurrency(
+        initialData.credits ?? [],
+        makeToOrderCurrency(initCurrency, initRate)
+      )
+    );
+    return drafts.map((d, idx) => ({ ...d, base_amount: bases[idx].toFixed(2) }));
+  });
   const [payments, setPayments] = useState<PaymentDraft[]>(
     initialData?.payments?.map((p) => ({
       ...p,
@@ -523,6 +695,7 @@ export function NewPaymentOrderForm({
         discount_pct: '0',
         currency: inv.currency ?? 'ARS',
         exchange_rate: inv.exchange_rate || 1,
+        rate_override: '',
         is_on_account: false,
       });
       totalAmount += amount;
@@ -562,23 +735,40 @@ export function NewPaymentOrderForm({
 
   // Los totales van en la moneda de la orden: sumar los importes crudos
   // mezclaría dólares con pesos (tsk-576).
-  const toOrderCurrency = useCallback(
-    (amount: number, item: Pick<ItemDraft, 'currency' | 'exchange_rate'>) =>
-      convertAmount({
-        amount,
-        from: item.currency,
-        to: orderCurrency,
-        rate: effectiveRate(item, {
-          currency: orderCurrency,
-          exchange_rate: orderExchangeRate,
-        }),
-      }),
+  const toOrderCurrency = useMemo(
+    () => makeToOrderCurrency(orderCurrency, orderExchangeRate),
     [orderCurrency, orderExchangeRate]
   );
 
+  /**
+   * Créditos de NC convertidos a la moneda de la orden. Bajan el neto a
+   * transferir (TKT-586) y, antes, la base del descuento de cada línea.
+   */
+  const creditsTotal = useMemo(
+    () => creditsInOrderCurrency(credits, toOrderCurrency),
+    [credits, toOrderCurrency]
+  );
+
+  /**
+   * Ítems con el importe final. En las líneas con descuento, el % se aplica
+   * sobre la base menos la parte de NC de la orden que le toca: factura $200 −
+   * NC $50 = $150, y el descuento va sobre esos $150.
+   */
+  const pricedItems = useMemo(() => {
+    const lines = toDiscountLines(items, orderCurrency, orderExchangeRate);
+    const amounts = discountedAmounts(lines, creditsTotal);
+    const shares = creditSharesByLine(lines, creditsTotal);
+    return items.map((item, idx) => ({
+      ...item,
+      amount: amounts[idx] === null ? item.amount : amounts[idx]!.toFixed(2),
+      // Importe sobre el que se calculó el descuento: base − parte de NC.
+      discount_base: Math.round((lines[idx].base - shares[idx]) * 100) / 100,
+    }));
+  }, [items, orderCurrency, orderExchangeRate, creditsTotal]);
+
   const itemsTotal = useMemo(
-    () => items.reduce((acc, i) => acc + toOrderCurrency(parseFloat(i.amount) || 0, i), 0),
-    [items, toOrderCurrency]
+    () => pricedItems.reduce((acc, i) => acc + toOrderCurrency(parseFloat(i.amount) || 0, i), 0),
+    [pricedItems, toOrderCurrency]
   );
   const grossItemsTotal = useMemo(
     () => items.reduce((acc, i) => acc + toOrderCurrency(parseFloat(i.base_amount) || 0, i), 0),
@@ -598,25 +788,32 @@ export function NewPaymentOrderForm({
     () => items.some((i) => i.currency !== orderCurrency),
     [items, orderCurrency]
   );
-
+  const needsOrderRate =
+    orderCurrency !== BASE_CURRENCY ||
+    hasForeignItems ||
+    credits.some((c) => c.credit_note_id && c.currency !== orderCurrency);
   /**
-   * Créditos de NC convertidos a la moneda de la orden. No tocan el total de
-   * ítems (que es lo facturado y la base de las retenciones): bajan el neto a
-   * transferir (TKT-586).
+   * El TC de la orden es obligatorio solo si alguien lo va a usar: una línea en
+   * otra moneda sin TC propio, o una nota de crédito en otra moneda (los
+   * créditos siempre convierten al TC de la orden).
    */
-  const creditsTotal = useMemo(
-    () =>
-      credits.reduce(
-        (acc, c) =>
-          acc +
-          toOrderCurrency(parseFloat(c.amount) || 0, {
-            currency: c.currency,
-            exchange_rate: c.exchange_rate,
-          }),
-        0
-      ),
-    [credits, toOrderCurrency]
-  );
+  const orderRateRequired =
+    items.some((i) => i.currency !== orderCurrency && !(parseFloat(i.rate_override) > 1)) ||
+    credits.some((c) => c.credit_note_id && c.currency !== orderCurrency);
+
+  // Al crear, el TC del día arranca con la última cotización de la empresa. En
+  // edición no se toca: una OP vieja en pesos guardó TC 1 y se convirtió con el
+  // de cada factura, y pisarlo le cambiaría los importes.
+  const ratePrefilledRef = useRef(false);
+  useEffect(() => {
+    if (isEdit || !needsOrderRate || ratePrefilledRef.current) return;
+    ratePrefilledRef.current = true;
+    getLatestExchangeRate('USD').then((rate) => {
+      if (rate && rate.valor > 1) {
+        setOrderExchangeRate((prev) => (prev > 1 ? prev : rate.valor));
+      }
+    });
+  }, [isEdit, needsOrderRate]);
 
   const orderSymbol = currencySymbol(orderCurrency);
   const netToPay = Math.round((itemsTotal - retentionsTotal - creditsTotal) * 100) / 100;
@@ -660,9 +857,11 @@ export function NewPaymentOrderForm({
       updateCredit(index, { credit_note_id: creditNoteId, label: '' });
       return;
     }
+    // Lo que queda por cubrir se mide sin descuento: el descuento se calcula
+    // después de restar las NC, así que una NC puede cubrir el saldo completo.
     const pendingInOrderCurrency = Math.max(
       0,
-      Math.round((itemsTotal - retentionsTotal - creditsTotal) * 100) / 100
+      Math.round((grossItemsTotal - retentionsTotal - creditsTotal) * 100) / 100
     );
     const rate = effectiveRate(
       { currency: note.currency, exchange_rate: note.exchange_rate },
@@ -757,6 +956,7 @@ export function NewPaymentOrderForm({
         // así el importe convertido coincide con lo que se facturó (tsk-576).
         currency: invoice.currency ?? 'ARS',
         exchange_rate: invoice.exchange_rate || 1,
+        rate_override: '',
         is_on_account: false,
       },
     ]);
@@ -780,6 +980,7 @@ export function NewPaymentOrderForm({
         // Los gastos no tienen moneda propia: van siempre en la base.
         currency: BASE_CURRENCY,
         exchange_rate: 1,
+        rate_override: '',
         is_on_account: false,
       },
     ]);
@@ -805,6 +1006,7 @@ export function NewPaymentOrderForm({
         // moneda de la orden, sin conversión.
         currency: orderCurrency,
         exchange_rate: 1,
+        rate_override: '',
         is_on_account: true,
       },
     ]);
@@ -814,12 +1016,30 @@ export function NewPaymentOrderForm({
     setItems((prev) => prev.filter((_, i) => i !== index));
   };
 
+  /**
+   * TC de la factura de una línea, para ofrecerlo con un clic. Al crear, la
+   * línea lo trae en `exchange_rate`; al editar ese campo es el TC ya aplicado,
+   * así que se busca en las facturas pendientes.
+   */
+  const invoiceRateFor = (item: ItemDraft): number | null => {
+    if (!item.invoice_id) return null;
+    const invoice = pendingInvoices?.find((inv) => inv.id === item.invoice_id);
+    const rate = invoice?.exchange_rate ?? (isEdit ? null : item.exchange_rate);
+    return rate && rate > 1 ? rate : null;
+  };
+
   // Editar el monto a mano desvincula la línea del %: pasa a ser un importe manual.
   const updateItemAmount = (index: number, amount: string) => {
     setItems((prev) =>
       prev.map((item, i) =>
         i === index ? { ...item, amount, base_amount: amount, discount_pct: '0' } : item
       )
+    );
+  };
+
+  const updateItemRate = (index: number, rate: string) => {
+    setItems((prev) =>
+      prev.map((item, i) => (i === index ? { ...item, rate_override: rate } : item))
     );
   };
 
@@ -887,9 +1107,20 @@ export function NewPaymentOrderForm({
       prev.map((p, i) => (i === index ? ({ ...p, ...patch } as PaymentDraft) : p))
     );
 
+  const supplierOptions = useMemo(
+    () => suppliers.map((s) => supplierOption(s, `${s.code} — ${s.business_name}`)),
+    [suppliers]
+  );
+
   const handleSubmit = async () => {
     if (items.length === 0) {
       toast.error('Agregá al menos un ítem');
+      return;
+    }
+    if (orderRateRequired && !isEdit && !(orderExchangeRate > 1)) {
+      toast.error(
+        'Cargá el tipo de cambio del día del pago, o el de cada comprobante en otra moneda'
+      );
       return;
     }
     // Con el crédito de las NC cubriendo todo el neto no queda plata por
@@ -937,16 +1168,24 @@ export function NewPaymentOrderForm({
         currency: orderCurrency as (typeof SUPPORTED_CURRENCIES)[number],
         // Tipo de cambio de referencia de la orden: el que se aplica a cada
         // comprobante viaja en el ítem, porque cada factura trae el suyo.
-        exchange_rate: orderExchangeRate,
+        exchange_rate: orderExchangeRate > 0 ? orderExchangeRate : 1,
         scheduled_payment_date: scheduledDate || null,
         notes: notes.trim() || null,
-        items: items.map((i) => ({
+        items: pricedItems.map((i) => ({
           invoice_id: i.invoice_id,
           expense_id: i.expense_id,
           amount: i.amount.trim(),
           currency: i.currency as (typeof SUPPORTED_CURRENCIES)[number],
           exchange_rate: i.exchange_rate,
+          // Solo viaja si la línea está en otra moneda y tiene TC propio.
+          rate_override:
+            i.currency !== orderCurrency && parseFloat(i.rate_override) > 1
+              ? parseFloat(i.rate_override)
+              : null,
           discount_pct: parseFloat(i.discount_pct) || 0,
+          // Saldo sobre el que se aplicó el descuento: con él el servidor guarda
+          // cuánto condonó y la factura queda cancelada (TKT-905).
+          base_amount: parseFloat(i.base_amount) || null,
           is_on_account: i.is_on_account,
         })),
         payments: effectivePayments.map((p) => ({
@@ -1011,13 +1250,14 @@ export function NewPaymentOrderForm({
           <div className="space-y-1.5">
             <Label>Proveedor</Label>
             <SearchableSelect
-              options={suppliers.map((s) => ({ value: s.id, label: `${s.code} — ${s.business_name}` }))}
+              options={supplierOptions}
               value={supplierId}
               onValueChange={handleSupplierChange}
               placeholder="Seleccionar proveedor"
-              searchPlaceholder="Buscar proveedor..."
+              searchPlaceholder="Buscar por razón social o CUIT…"
               emptyMessage="No se encontró el proveedor."
             />
+            <SupplierCuitHint taxId={suppliers.find((s) => s.id === supplierId)?.tax_id} />
           </div>
           <div className="space-y-1.5">
             <Label>Fecha</Label>
@@ -1049,25 +1289,27 @@ export function NewPaymentOrderForm({
             </Select>
             {hasForeignItems && orderCurrency === BASE_CURRENCY && (
               <p className="text-xs text-muted-foreground">
-                Hay comprobantes en otra moneda. Se convierten con el tipo de cambio de cada factura.
+                Hay comprobantes en dólares: se pagan en pesos al tipo de cambio del día del pago.
               </p>
             )}
           </div>
 
-          {/* Una factura en pesos trae tipo de cambio 1 y no alcanza para
-              convertirla si la orden está en dólares: ahí lo pone la orden. */}
-          {orderCurrency !== BASE_CURRENCY && (
+          {/* TC del día del pago: convierte todo comprobante en otra moneda que
+              la orden, en las dos direcciones. */}
+          {needsOrderRate && (
             <div className="space-y-1.5">
-              <Label>Tipo de cambio (1 {orderCurrency} = ? {BASE_CURRENCY})</Label>
+              <Label>Tipo de cambio del día del pago (1 USD = ? {BASE_CURRENCY})</Label>
               <Input
                 type="number"
                 step="0.0001"
                 min="0"
-                value={orderExchangeRate || ''}
+                value={orderExchangeRate > 1 ? orderExchangeRate : ''}
                 onChange={(e) => setOrderExchangeRate(parseFloat(e.target.value) || 0)}
               />
               <p className="text-xs text-muted-foreground">
-                Se aplica a los comprobantes en {BASE_CURRENCY}.
+                {isEdit && orderExchangeRate <= 1
+                  ? 'Sin cargar: se usa el tipo de cambio de cada factura.'
+                  : 'Se aplica a los comprobantes en otra moneda que no tengan un TC propio en su línea.'}
               </p>
             </div>
           )}
@@ -1310,12 +1552,15 @@ export function NewPaymentOrderForm({
                   <TableRow>
                     <TableHead>Documento</TableHead>
                     <TableHead className="text-right w-[110px]">Desc. %</TableHead>
+                    {hasForeignItems && (
+                      <TableHead className="text-right w-[170px]">TC</TableHead>
+                    )}
                     <TableHead className="text-right w-[170px]">Monto</TableHead>
                     <TableHead className="w-[50px]"></TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {items.map((item, idx) => (
+                  {pricedItems.map((item, idx) => (
                     <TableRow key={idx}>
                       <TableCell className="font-mono">
                         {item.invoice_label ? (
@@ -1342,6 +1587,20 @@ export function NewPaymentOrderForm({
                           className="text-right font-mono"
                         />
                       </TableCell>
+                      {hasForeignItems && (
+                        <TableCell className="text-right align-top">
+                          {item.currency !== orderCurrency ? (
+                            <ItemRateCell
+                              value={item.rate_override}
+                              orderRate={orderExchangeRate}
+                              invoiceRate={invoiceRateFor(item)}
+                              onChange={(rate) => updateItemRate(idx, rate)}
+                            />
+                          ) : (
+                            <span className="text-muted-foreground">-</span>
+                          )}
+                        </TableCell>
+                      )}
                       <TableCell className="text-right">
                         <Input
                           type="number"
@@ -1352,7 +1611,15 @@ export function NewPaymentOrderForm({
                         />
                         {(parseFloat(item.discount_pct) || 0) > 0 && (
                           <p className="text-[11px] text-muted-foreground mt-1">
-                            sobre ${(parseFloat(item.base_amount) || 0).toFixed(2)}
+                            sobre ${item.discount_base.toFixed(2)}
+                            {item.discount_base < (parseFloat(item.base_amount) || 0) - 0.005 &&
+                              ' (neto de NC)'}
+                          </p>
+                        )}
+                        {item.currency !== orderCurrency && (
+                          <p className="text-[11px] text-muted-foreground mt-1">
+                            {item.currency} = {currencySymbol(orderCurrency)}
+                            {toOrderCurrency(parseFloat(item.amount) || 0, item).toFixed(2)}
                           </p>
                         )}
                       </TableCell>
@@ -1612,9 +1879,13 @@ export function NewPaymentOrderForm({
                   </div>
                 )}
 
-                {['TRANSFER', 'DEBIT_CARD', 'CREDIT_CARD', 'DEBIN_CREDIN'].includes(p.payment_method) && (
+                {['TRANSFER', 'DEBIT_CARD', 'CREDIT_CARD', 'DEBIN_CREDIN', 'AUTOMATIC_DEBIT'].includes(
+                  p.payment_method
+                ) && (
                   <div className="md:col-span-3 space-y-1.5">
-                    <Label>Cuenta bancaria</Label>
+                    <Label>
+                      {p.payment_method === 'AUTOMATIC_DEBIT' ? 'Cuenta a debitar' : 'Cuenta bancaria'}
+                    </Label>
                     <Select
                       value={p.bank_account_id ?? ''}
                       onValueChange={(v) => updatePayment(idx, { bank_account_id: v })}

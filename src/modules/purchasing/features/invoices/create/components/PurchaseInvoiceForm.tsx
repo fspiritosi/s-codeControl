@@ -10,6 +10,12 @@ import {
 } from '@/modules/purchasing/shared/validators';
 import { VOUCHER_TYPE_LABELS } from '@/modules/purchasing/shared/types';
 import {
+  coerceVoucherTypeForSupplier,
+  getVoucherTypeSupplierError,
+  isVatFreeVoucherType,
+  isVoucherTypeAllowedForSupplier,
+} from '@/shared/lib/purchase-voucher-rules';
+import {
   createPurchaseInvoice,
   updatePurchaseInvoice,
   preparePurchaseInvoiceAttachmentUpload,
@@ -30,8 +36,12 @@ import { Input } from '@/shared/components/ui/input';
 import { MultiSelectCombobox } from '@/shared/components/ui/multi-select-combobox';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/shared/components/ui/select';
 import { SearchableSelect } from '@/shared/components/ui/searchable-select';
+import { SupplierCuitHint } from '@/shared/components/common/SupplierCuitHint';
+import { formatCuit, supplierOption } from '@/shared/lib/cuit';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/shared/components/ui/table';
 import { toast } from 'sonner';
+import { formatCurrencyIn } from '@/shared/lib/utils/formatters';
+import { getLatestExchangeRate } from '@/shared/actions/exchange-rates';
 import { useRouter } from 'next/navigation';
 import { Plus, Trash2, LinkIcon, Paperclip, X, PackagePlus, AlertTriangle, CheckCircle2 } from 'lucide-react';
 import { useMemo, useState, useEffect, useRef } from 'react';
@@ -40,16 +50,6 @@ import InvoiceAIUpload, { type InvoiceExtractionResult } from './InvoiceAIUpload
 import QuickCreateSupplierModal, { type QuickCreatedSupplier } from './_QuickCreateSupplierModal';
 
 type FormValues = z.infer<typeof purchaseInvoiceSchema>;
-
-/** Formatea 11 dígitos a XX-XXXXXXXX-X para mostrar; si no, devuelve tal cual. */
-function formatCuitDisplay(cuit: string | null): string {
-  if (!cuit) return '';
-  const clean = cuit.replace(/\D/g, '');
-  if (clean.length === 11) {
-    return `${clean.slice(0, 2)}-${clean.slice(2, 10)}-${clean.slice(10)}`;
-  }
-  return cuit;
-}
 
 /** Badge de estado de extracción AI para un campo. */
 function FieldStatusBadge({ status }: { status: 'extracted' | 'review' | null }) {
@@ -102,6 +102,7 @@ export type InvoiceInitialData = {
   cae: string;
   currency: string;
   exchange_rate: number;
+  order_exchange_rate: number | null;
   notes: string;
   original_invoice_id: string | null;
   purchase_order_ids: string[];
@@ -113,7 +114,7 @@ export type InvoiceInitialData = {
 };
 
 interface Props {
-  suppliers: { id: string; code: string; business_name: string; tax_id?: string | null }[];
+  suppliers: { id: string; code: string; business_name: string; tax_id?: string | null; tax_condition?: string | null }[];
   products: { id: string; code: string; name: string; cost_price: number; vat_rate: number }[];
   perceptionTypes: PerceptionTypeOpt[];
   initialData?: InvoiceInitialData;
@@ -156,6 +157,7 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
           cae: initialData.cae,
           currency: (initialData.currency as 'ARS' | 'USD') ?? 'ARS',
           exchange_rate: initialData.exchange_rate ?? 1,
+          order_exchange_rate: initialData.order_exchange_rate ?? null,
           notes: initialData.notes,
           original_invoice_id: initialData.original_invoice_id ?? null,
           purchase_order_id: '',
@@ -169,7 +171,7 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
       : {
           supplier_id: '', voucher_type: 'FACTURA_A', point_of_sale: '00001', number: '',
           issue_date: new Date().toISOString().split('T')[0], due_date: '', cae: '',
-          currency: 'ARS', exchange_rate: 1, notes: '',
+          currency: 'ARS', exchange_rate: 1, order_exchange_rate: null, notes: '',
           original_invoice_id: null,
           purchase_order_id: '',
           purchase_order_ids: [],
@@ -182,6 +184,7 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
   });
 
   const { fields, append, remove, replace } = useFieldArray({ control: form.control, name: 'lines' });
+  const supplierOptions = useMemo(() => suppliers.map((s) => supplierOption(s)), [suppliers]);
   const {
     fields: perceptionFields,
     append: appendPerception,
@@ -203,6 +206,56 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
   const isCreditNote = ['NOTA_CREDITO_A', 'NOTA_CREDITO_B', 'NOTA_CREDITO_C'].includes(
     watchedVoucherType as string
   );
+  // --- TKT-887: letra del comprobante según la condición fiscal del proveedor ---
+  const supplierTaxCondition = suppliers.find((s) => s.id === watchedSupplier)?.tax_condition ?? null;
+  // En edición, el tipo con el que ya estaba guardada la factura sigue siendo
+  // válido aunque sea anterior a la regla.
+  const isLegacyVoucherType = isEditMode && watchedVoucherType === initialData?.voucher_type;
+  const voucherTypeError = isLegacyVoucherType
+    ? null
+    : getVoucherTypeSupplierError(watchedVoucherType as string, supplierTaxCondition);
+  const voucherTypeOptions = useMemo(
+    () =>
+      Object.entries(VOUCHER_TYPE_LABELS).filter(
+        ([type]) =>
+          isVoucherTypeAllowedForSupplier(type, supplierTaxCondition) ||
+          // El valor actual siempre se lista para que el select no quede vacío.
+          type === watchedVoucherType
+      ),
+    [supplierTaxCondition, watchedVoucherType]
+  );
+
+  // Al elegir proveedor se acomoda la letra, salvo que el tipo ya venga cargado
+  // a mano o por la lectura AI: ahí se avisa en vez de cambiarlo en silencio.
+  const voucherTypeTouchedRef = useRef(false);
+  useEffect(() => {
+    if (isEditMode || !supplierTaxCondition) return;
+    if (voucherTypeTouchedRef.current) return;
+    const current = form.getValues('voucher_type') as string;
+    const next = coerceVoucherTypeForSupplier(current, supplierTaxCondition);
+    if (next !== current) form.setValue('voucher_type', next as FormValues['voucher_type']);
+  }, [supplierTaxCondition]);
+
+  // Los comprobantes C no discriminan IVA: las líneas quedan en 0 %.
+  const isVatFree = isVatFreeVoucherType(watchedVoucherType as string);
+  const wasVatFreeRef = useRef(isVatFree);
+  useEffect(() => {
+    const lines = (form.getValues('lines') as LineField[]) || [];
+    if (isVatFree) {
+      lines.forEach((l, index) => {
+        if (Number(l.vat_rate) !== 0) form.setValue(`lines.${index}.vat_rate`, 0, { shouldDirty: true });
+      });
+    } else if (wasVatFreeRef.current) {
+      // Al salir de un comprobante C se repone la alícuota del producto (o 21 %).
+      lines.forEach((l, index) => {
+        const product = localProducts.find((p) => p.id === l.product_id);
+        form.setValue(`lines.${index}.vat_rate`, product?.vat_rate ?? 21, { shouldDirty: true });
+      });
+    }
+    wasVatFreeRef.current = isVatFree;
+    // `watchedLines` cubre las líneas que se agregan después (manuales, de OC o AI).
+  }, [isVatFree, watchedLines]);
+
   const [creditNoteInvoices, setCreditNoteInvoices] = useState<
     { id: string; full_number: string; voucher_type: string; total: number }[]
   >([]);
@@ -220,6 +273,49 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
 
   // Índice line_id → order_id para poder filtrar al deseleccionar OCs
   const poLineToOrderRef = useRef<Map<string, string>>(new Map());
+  // Costo de cada línea traída de una OC, en la moneda de la OC. Es la base para
+  // reconvertir el precio cuando cambian la moneda o el TC de la factura.
+  const poLineCostRef = useRef<Map<string, { cost: number; currency: string }>>(new Map());
+
+  const watchedCurrency = useWatch({ control: form.control, name: 'currency' });
+  const watchedRate = useWatch({ control: form.control, name: 'exchange_rate' });
+  const watchedOrderRate = useWatch({ control: form.control, name: 'order_exchange_rate' });
+  const linkedOrderCurrency: string | null = useMemo(() => {
+    const linked = availableOrders.find((o) => watchedOrderIds.includes(o.id));
+    if (linked) return linked.currency ?? 'ARS';
+    // En edición la OC puede ya no figurar entre las facturables.
+    return initialData?.order_exchange_rate ? 'USD' : null;
+  }, [availableOrders, watchedOrderIds, initialData?.order_exchange_rate]);
+  // Caso típico: OC en dólares, el proveedor factura en pesos al TC de la fecha
+  // de la factura. Ese TC convierte las líneas y descuenta el saldo de la OC.
+  const needsOrderRate = watchedCurrency === 'ARS' && !!linkedOrderCurrency && linkedOrderCurrency !== 'ARS';
+
+  /** Costo de una línea de OC expresado en la moneda de la factura. */
+  const toInvoiceCost = (cost: number, fromCurrency: string): number => {
+    const invoiceCurrency = form.getValues('currency');
+    if (fromCurrency === invoiceCurrency) return cost;
+    const rate =
+      invoiceCurrency === 'ARS'
+        ? Number(form.getValues('order_exchange_rate'))
+        : Number(form.getValues('exchange_rate'));
+    if (!(rate > 1)) return cost;
+    const converted = invoiceCurrency === 'ARS' ? cost * rate : cost / rate;
+    return Math.round(converted * 1000) / 1000;
+  };
+
+  // Al cambiar la moneda o el TC se reconvierten los precios de las líneas que
+  // vinieron de una OC (las manuales no se tocan).
+  useEffect(() => {
+    const lines = form.getValues('lines') as LineField[];
+    lines.forEach((l, index) => {
+      const original = l.purchase_order_line_id ? poLineCostRef.current.get(l.purchase_order_line_id) : undefined;
+      if (!original) return;
+      const next = toInvoiceCost(original.cost, original.currency);
+      if (Math.abs(next - (Number(l.unit_cost) || 0)) > 0.0005) {
+        form.setValue(`lines.${index}.unit_cost`, next, { shouldDirty: true });
+      }
+    });
+  }, [watchedCurrency, watchedRate, watchedOrderRate]);
   const initialSupplierRef = useRef(initialData?.supplier_id || '');
   const didMountRef = useRef(false);
 
@@ -269,6 +365,15 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
     const addedIds = newIds.filter((id) => !oldIds.includes(id));
     const removedIds = oldIds.filter((id) => !newIds.includes(id));
 
+    // "Seleccionar todas" puede juntar OCs en pesos y en dólares.
+    const currencies = new Set(
+      availableOrders.filter((o) => newIds.includes(o.id)).map((o) => o.currency ?? 'ARS')
+    );
+    if (currencies.size > 1) {
+      toast.error('No se pueden facturar juntas OCs en monedas distintas');
+      return;
+    }
+
     // 1) Remover líneas de OCs deseleccionadas (preservar manuales y de otras OCs)
     if (removedIds.length > 0) {
       const currentLines = form.getValues('lines') as LineField[];
@@ -287,6 +392,21 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
 
     // 2) Agregar líneas de OCs nuevas (append, no replace)
     if (addedIds.length > 0) {
+      // La moneda de la factura es la del comprobante del proveedor, no la de la
+      // OC. Si la OC está en dólares y la factura en pesos, se precarga el TC de
+      // la factura con la última cotización (o el de referencia de la OC).
+      const addedOrder = availableOrders.find((o) => o.id === addedIds[0]);
+      const orderCurrency = addedOrder?.currency ?? 'ARS';
+      if (
+        orderCurrency !== 'ARS' &&
+        form.getValues('currency') === 'ARS' &&
+        !(Number(form.getValues('order_exchange_rate')) > 1)
+      ) {
+        const latest = await getLatestExchangeRate(orderCurrency);
+        const rate = latest && latest.valor > 1 ? latest.valor : Number(addedOrder?.exchange_rate) || null;
+        form.setValue('order_exchange_rate', rate, { shouldDirty: true });
+        toast.info(`La OC está en ${orderCurrency}: los precios se convierten a pesos. Revisá el tipo de cambio de la factura.`);
+      }
       const bulkLines = await getPurchaseOrderLinesForInvoicingBulk(addedIds);
       const currentLines = form.getValues('lines') as LineField[];
       const hasOnlyPlaceholder =
@@ -298,11 +418,12 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
 
       for (const l of bulkLines) {
         poLineToOrderRef.current.set(l.id, l.order_id);
+        poLineCostRef.current.set(l.id, { cost: l.unit_cost, currency: l.order_currency });
         append({
           product_id: l.product?.id || '',
           description: l.description,
           quantity: l.pending_qty,
-          unit_cost: l.unit_cost,
+          unit_cost: toInvoiceCost(l.unit_cost, l.order_currency),
           vat_rate: l.vat_rate,
           discount_type: null,
           discount_value: null,
@@ -442,6 +563,7 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
       if (key === 'lines') return; // se trata aparte con replace()
       const value = values[key];
       if (value === undefined) return;
+      if (key === 'voucher_type') voucherTypeTouchedRef.current = true;
       form.setValue(key, value as any, { shouldValidate: true, shouldDirty: true });
       filled.add(key as string);
     });
@@ -500,7 +622,13 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
   const handleSupplierCreated = (supplier: QuickCreatedSupplier) => {
     setSuppliers((prev) => [
       ...prev,
-      { id: supplier.id, code: supplier.code, business_name: supplier.business_name, tax_id: supplier.tax_id },
+      {
+        id: supplier.id,
+        code: supplier.code,
+        business_name: supplier.business_name,
+        tax_id: supplier.tax_id,
+        tax_condition: supplier.tax_condition,
+      },
     ]);
     form.setValue('supplier_id', supplier.id, { shouldValidate: true, shouldDirty: true });
     // Ya no es un campo de baja confianza, y quedó "extraído"/resuelto.
@@ -514,12 +642,20 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
   };
 
   const onSubmit = async (values: FormValues) => {
+    if (voucherTypeError) {
+      toast.error(voucherTypeError);
+      return;
+    }
+    if (needsOrderRate && !(Number(values.order_exchange_rate) > 1)) {
+      toast.error('Ingresá el tipo de cambio de la factura para convertir la OC en dólares');
+      return;
+    }
     const sanitizedLines = (values.lines as LineField[]).map((l) => ({
       product_id: l.product_id,
       description: l.description,
       quantity: l.quantity,
       unit_cost: l.unit_cost,
-      vat_rate: l.vat_rate,
+      vat_rate: isVatFree ? 0 : l.vat_rate,
       discount_type: l.discount_type || undefined,
       discount_value: l.discount_value != null ? l.discount_value : undefined,
       purchase_order_line_id: l.purchase_order_line_id || undefined,
@@ -544,6 +680,7 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
       cae: values.cae,
       currency: values.currency,
       exchange_rate: values.currency === 'ARS' ? 1 : Number(values.exchange_rate) || 1,
+      order_exchange_rate: needsOrderRate ? Number(values.order_exchange_rate) : null,
       notes: values.notes,
       original_invoice_id: isCreditNote ? (values.original_invoice_id || null) : null,
       purchase_order_ids: values.purchase_order_ids || [],
@@ -640,13 +777,14 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
                   />
                 ) : (
                   <SearchableSelect
-                    options={suppliers.map((s) => ({ value: s.id, label: s.business_name }))}
+                    options={supplierOptions}
                     value={field.value}
                     onValueChange={field.onChange}
                     placeholder="Seleccionar proveedor"
-                    searchPlaceholder="Buscar proveedor..."
+                    searchPlaceholder="Buscar por razón social o CUIT…"
                   />
                 )}
+                <SupplierCuitHint taxId={suppliers.find((s) => s.id === field.value)?.tax_id} />
                 {!isEditMode &&
                   !supplierAlertDismissed &&
                   (pendingSupplierData.cuit || pendingSupplierData.razonSocial) &&
@@ -658,7 +796,7 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
                         <p>
                           No encontramos un proveedor con CUIT{' '}
                           <span className="font-mono font-medium">
-                            {formatCuitDisplay(pendingSupplierData.cuit) || '(sin CUIT)'}
+                            {formatCuit(pendingSupplierData.cuit) || '(sin CUIT)'}
                           </span>
                           .
                         </p>
@@ -691,10 +829,12 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
             )} />
             <FormField control={form.control} name="voucher_type" render={({ field }) => (
               <FormItem><FormLabel className="flex items-center">Tipo *<FieldStatusBadge status={fieldStatus('voucher_type')} /></FormLabel>
-                <Select onValueChange={field.onChange} value={field.value}>
+                <Select onValueChange={(v) => { voucherTypeTouchedRef.current = true; field.onChange(v); }} value={field.value}>
                   <FormControl><SelectTrigger><SelectValue /></SelectTrigger></FormControl>
-                  <SelectContent>{Object.entries(VOUCHER_TYPE_LABELS).map(([v, l]) => <SelectItem key={v} value={v}>{l}</SelectItem>)}</SelectContent>
-                </Select><FormMessage /></FormItem>
+                  <SelectContent>{voucherTypeOptions.map(([v, l]) => <SelectItem key={v} value={v}>{l}</SelectItem>)}</SelectContent>
+                </Select>
+                {voucherTypeError && <p className="text-xs font-medium text-destructive">{voucherTypeError}</p>}
+                <FormMessage /></FormItem>
             )} />
             {isCreditNote && (
               <FormField control={form.control} name="original_invoice_id" render={({ field }) => (
@@ -780,6 +920,28 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
                 </FormItem>
               )} />
             )}
+            {needsOrderRate && (
+              <FormField control={form.control} name="order_exchange_rate" render={({ field }) => (
+                <FormItem>
+                  <FormLabel>Tipo de cambio de la factura (1 {linkedOrderCurrency} = ? ARS) *</FormLabel>
+                  <FormControl>
+                    <Input
+                      type="number"
+                      step="0.0001"
+                      min="0"
+                      placeholder="1200.0000"
+                      {...field}
+                      value={field.value ?? ''}
+                      onChange={(e) => field.onChange(e.target.value === '' ? null : e.target.value)}
+                    />
+                  </FormControl>
+                  <p className="text-xs text-muted-foreground">
+                    La OC está en {linkedOrderCurrency}: sus precios se pasan a pesos con este tipo de cambio, y la factura descuenta el saldo de la OC al mismo valor.
+                  </p>
+                  <FormMessage />
+                </FormItem>
+              )} />
+            )}
           </CardContent>
         </Card>
 
@@ -792,10 +954,17 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
             </CardHeader>
             <CardContent>
               <MultiSelectCombobox
-                options={availableOrders.map((o) => ({
-                  label: `${o.full_number} — $${o.total.toFixed(2)}`,
-                  value: o.id,
-                }))}
+                options={availableOrders
+                  // Una factura tiene una sola moneda: con una OC elegida solo
+                  // se ofrecen las de su misma moneda.
+                  .filter((o) => {
+                    const first = availableOrders.find((x) => watchedOrderIds.includes(x.id));
+                    return !first || watchedOrderIds.includes(o.id) || (o.currency ?? 'ARS') === (first.currency ?? 'ARS');
+                  })
+                  .map((o) => ({
+                    label: `${o.full_number} — ${formatCurrencyIn(o.total, o.currency)}`,
+                    value: o.id,
+                  }))}
                 placeholder="Seleccionar OCs (opcional — carga líneas pendientes de facturar)"
                 emptyMessage="No hay OCs facturables para este proveedor"
                 selectedValues={watchedOrderIds}
@@ -865,9 +1034,20 @@ export default function PurchaseInvoiceForm({ suppliers: initialSuppliers, produ
                         )}
                       </TableCell>
                       <TableCell><Input className="h-8 text-sm" {...form.register(`lines.${index}.description`)} /></TableCell>
-                      <TableCell><Input className="h-8 text-sm" type="number" step="1" min="1" {...form.register(`lines.${index}.quantity`, { valueAsNumber: true })} /></TableCell>
+                      <TableCell><Input className="h-8 text-sm" type="number" step="0.001" min="0.001" {...form.register(`lines.${index}.quantity`, { valueAsNumber: true })} /></TableCell>
                       <TableCell><Input className="h-8 text-sm" type="number" step="0.001" {...form.register(`lines.${index}.unit_cost`, { valueAsNumber: true })} /></TableCell>
-                      <TableCell><Input className="h-8 text-sm" type="number" step="0.5" {...form.register(`lines.${index}.vat_rate`, { valueAsNumber: true })} /></TableCell>
+                      <TableCell>
+                        {/* readOnly y no disabled: react-hook-form descarta el valor de los inputs deshabilitados */}
+                        <Input
+                          className={`h-8 text-sm ${isVatFree ? 'bg-muted text-muted-foreground' : ''}`}
+                          type="number"
+                          step="0.5"
+                          readOnly={isVatFree}
+                          tabIndex={isVatFree ? -1 : undefined}
+                          title={isVatFree ? 'Los comprobantes C no discriminan IVA' : undefined}
+                          {...form.register(`lines.${index}.vat_rate`, { valueAsNumber: true })}
+                        />
+                      </TableCell>
                       <TableCell>
                         <Select
                           value={dType || '_none'}

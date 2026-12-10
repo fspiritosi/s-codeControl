@@ -5,6 +5,7 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { createSupplierSchema } from '@/modules/suppliers/shared/validators';
 import { TAX_CONDITION_LABELS } from '@/modules/suppliers/shared/types';
+import { SELECTABLE_SUPPLIER_TAX_CONDITIONS } from '@/shared/lib/purchase-voucher-rules';
 import { createSupplier, updateSupplier } from '@/modules/suppliers/features/list/actions.server';
 import { Button } from '@/shared/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/shared/components/ui/card';
@@ -133,9 +134,16 @@ export default function SupplierForm({ supplier }: Props) {
                 <Select onValueChange={field.onChange} value={field.value}>
                   <FormControl><SelectTrigger><SelectValue /></SelectTrigger></FormControl>
                   <SelectContent>
-                    {Object.entries(TAX_CONDITION_LABELS).map(([value, label]) => (
-                      <SelectItem key={value} value={value}>{label}</SelectItem>
-                    ))}
+                    {/* Exento y Consumidor Final son condiciones de clientes: solo se
+                        muestran si el proveedor ya las tenía cargadas. */}
+                    {Object.entries(TAX_CONDITION_LABELS)
+                      .filter(([value]) =>
+                        (SELECTABLE_SUPPLIER_TAX_CONDITIONS as readonly string[]).includes(value) ||
+                        value === supplier?.tax_condition
+                      )
+                      .map(([value, label]) => (
+                        <SelectItem key={value} value={value}>{label}</SelectItem>
+                      ))}
                   </SelectContent>
                 </Select>
                 <FormMessage />

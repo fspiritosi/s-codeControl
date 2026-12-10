@@ -8,8 +8,14 @@ import {
   PURCHASE_INVOICE_ATTACHMENT_ALLOWED_MIME,
   PURCHASE_INVOICE_ATTACHMENT_MAX_BYTES,
 } from '@/modules/purchasing/shared/validators';
-import { isCreditNoteVoucherType, CREDIT_NOTE_VOUCHER_TYPES } from '@/modules/purchasing/shared/types';
-import { recalcInvoicingStatusMany } from '@/modules/purchasing/shared/recalc-invoicing-status';
+import {
+  isCreditNoteVoucherType,
+  CREDIT_NOTE_VOUCHER_TYPES,
+  ISSUED_PURCHASE_INVOICE_STATUSES,
+} from '@/modules/purchasing/shared/types';
+import { getVoucherTypeSupplierError, isVatFreeVoucherType } from '@/shared/lib/purchase-voucher-rules';
+import { recalcInvoicingStatusMany } from '@/shared/lib/recalc-invoicing-status';
+import { confirmDraftPurchaseInvoices } from '@/shared/lib/purchase-invoice-confirm';
 import {
   recalcPurchaseInvoiceStatus,
   recalcPurchaseInvoiceStatusMany,
@@ -23,6 +29,20 @@ import {
   buildDateRangeFiltersWhere,
 } from '@/shared/components/data-table/helpers';
 import { revalidatePath } from 'next/cache';
+import { cuitDigits } from '@/shared/lib/cuit';
+
+/**
+ * Condición sobre el proveedor de la factura: razón social que contenga el
+ * texto o, si el texto parece un CUIT (solo dígitos, guiones, puntos o
+ * espacios), CUIT que contenga esos dígitos. El CUIT se guarda sin guiones, así
+ * que se busca con o sin ellos (TKT-901).
+ */
+function supplierSearchWhere(term: string) {
+  const byName = { business_name: { contains: term, mode: 'insensitive' } };
+  const digits = cuitDigits(term);
+  if (!digits || !/^[\d\s.\-]+$/.test(term.trim())) return byName;
+  return { OR: [byName, { tax_id: { contains: digits } }] };
+}
 
 export async function getPurchaseInvoicesPaginated(searchParams: DataTableSearchParams) {
   const { companyId } = await getActionContext();
@@ -37,7 +57,7 @@ export async function getPurchaseInvoicesPaginated(searchParams: DataTableSearch
     if (state.search) {
       where.OR = [
         { full_number: { contains: state.search, mode: 'insensitive' } },
-        { supplier: { business_name: { contains: state.search, mode: 'insensitive' } } },
+        { supplier: supplierSearchWhere(state.search) },
       ];
     }
 
@@ -49,7 +69,7 @@ export async function getPurchaseInvoicesPaginated(searchParams: DataTableSearch
 
     const supplierFilter = state.filters.supplier?.[0];
     if (supplierFilter) {
-      where.supplier = { business_name: { contains: supplierFilter, mode: 'insensitive' } };
+      where.supplier = supplierSearchWhere(supplierFilter);
     }
 
     const dateWhere = buildDateRangeFiltersWhere(state.filters, ['issue_date']);
@@ -58,7 +78,7 @@ export async function getPurchaseInvoicesPaginated(searchParams: DataTableSearch
     const [data, total] = await Promise.all([
       prisma.purchase_invoices.findMany({
         where: where as any,
-        include: { supplier: { select: { business_name: true } } },
+        include: { supplier: { select: { business_name: true, tax_id: true } } },
         skip,
         take,
         orderBy: { created_at: 'desc' },
@@ -75,6 +95,7 @@ export async function getPurchaseInvoicesPaginated(searchParams: DataTableSearch
         other_charges: Number(inv.other_charges),
         total: Number(inv.total),
         exchange_rate: Number(inv.exchange_rate),
+        order_exchange_rate: inv.order_exchange_rate != null ? Number(inv.order_exchange_rate) : null,
         discount_amount: Number(inv.discount_amount),
         global_discount_value:
           inv.global_discount_value !== null ? Number(inv.global_discount_value) : null,
@@ -118,6 +139,8 @@ export async function createPurchaseInvoice(data: {
   cae?: string;
   currency?: string;
   exchange_rate?: number;
+  /** TC con el que se convirtieron las líneas de una OC en otra moneda. */
+  order_exchange_rate?: number | null;
   notes?: string;
   original_invoice_id?: string | null;
   purchase_order_id?: string;
@@ -146,6 +169,15 @@ export async function createPurchaseInvoice(data: {
   try {
     const fullNumber = `${data.point_of_sale.padStart(5, '0')}-${data.number.padStart(8, '0')}`;
 
+    // La letra del comprobante depende de la condición fiscal del proveedor (TKT-887).
+    const supplier = await prisma.suppliers.findFirst({
+      where: { id: data.supplier_id, company_id: companyId },
+      select: { tax_condition: true },
+    });
+    if (!supplier) return { data: null, error: 'Proveedor no encontrado' };
+    const voucherTypeError = getVoucherTypeSupplierError(data.voucher_type, supplier.tax_condition);
+    if (voucherTypeError) return { data: null, error: voucherTypeError };
+
     // Paso 1: calcular líneas con descuento por línea
     const lines = data.lines.map((line) => {
       const subtotalBruto = line.quantity * line.unit_cost;
@@ -158,13 +190,15 @@ export async function createPurchaseInvoice(data: {
             ? discountValue
             : 0;
       const subtotal = r3(subtotalBruto - lineDiscount);
-      const vatAmount = r3(subtotal * (line.vat_rate / 100));
+      // Los comprobantes C no discriminan IVA (TKT-887).
+      const vatRate = isVatFreeVoucherType(data.voucher_type) ? 0 : line.vat_rate;
+      const vatAmount = r3(subtotal * (vatRate / 100));
       return {
         product_id: line.product_id || null,
         description: line.description,
         quantity: line.quantity,
         unit_cost: line.unit_cost,
-        vat_rate: line.vat_rate,
+        vat_rate: vatRate,
         discount_type: discountType as any,
         discount_value: discountType ? discountValue : null,
         discount_amount: r3(lineDiscount),
@@ -277,6 +311,7 @@ export async function createPurchaseInvoice(data: {
         cae: data.cae || null,
         currency: data.currency || 'ARS',
         exchange_rate: data.currency === 'ARS' ? 1 : (data.exchange_rate ?? 1),
+        order_exchange_rate: data.order_exchange_rate && data.order_exchange_rate > 1 ? data.order_exchange_rate : null,
         notes: data.notes || null,
         original_invoice_id: creditNoteOriginalId,
         purchase_order_id: primaryOrderId,
@@ -503,6 +538,7 @@ export async function getPurchaseInvoiceForEdit(invoiceId: string) {
     cae: invoice.cae || '',
     currency: invoice.currency || 'ARS',
     exchange_rate: invoice.exchange_rate != null ? Number(invoice.exchange_rate) : 1,
+    order_exchange_rate: invoice.order_exchange_rate != null ? Number(invoice.order_exchange_rate) : null,
     notes: invoice.notes || '',
     original_invoice_id: invoice.original_invoice_id ?? null,
     purchase_order_ids: orderIds,
@@ -545,6 +581,8 @@ export async function updatePurchaseInvoice(
     cae?: string;
     currency?: string;
     exchange_rate?: number;
+    /** TC con el que se convirtieron las líneas de una OC en otra moneda. */
+    order_exchange_rate?: number | null;
     notes?: string;
     original_invoice_id?: string | null;
     purchase_order_ids?: string[];
@@ -582,6 +620,7 @@ export async function updatePurchaseInvoice(
         voucher_type: true,
         original_invoice_id: true,
         purchase_order_id: true,
+        supplier: { select: { tax_condition: true } },
         lines: { select: { purchase_order_line: { select: { order_id: true } } } },
       },
     });
@@ -601,6 +640,14 @@ export async function updatePurchaseInvoice(
 
     const fullNumber = `${data.point_of_sale.padStart(5, '0')}-${data.number.padStart(8, '0')}`;
 
+    // La letra debe corresponder a la condición fiscal del proveedor (TKT-887).
+    // Solo se controla si el tipo cambia: las facturas cargadas antes de la
+    // regla tienen que poder seguir editándose sin tocar el tipo.
+    if (data.voucher_type !== existing.voucher_type) {
+      const voucherTypeError = getVoucherTypeSupplierError(data.voucher_type, existing.supplier.tax_condition);
+      if (voucherTypeError) return { data: null, error: voucherTypeError };
+    }
+
     // Calcular líneas (misma lógica que createPurchaseInvoice)
     const lines = data.lines.map((line) => {
       const subtotalBruto = line.quantity * line.unit_cost;
@@ -613,13 +660,15 @@ export async function updatePurchaseInvoice(
             ? discountValue
             : 0;
       const subtotal = r3(subtotalBruto - lineDiscount);
-      const vatAmount = r3(subtotal * (line.vat_rate / 100));
+      // Los comprobantes C no discriminan IVA (TKT-887).
+      const vatRate = isVatFreeVoucherType(data.voucher_type) ? 0 : line.vat_rate;
+      const vatAmount = r3(subtotal * (vatRate / 100));
       return {
         product_id: line.product_id || null,
         description: line.description,
         quantity: line.quantity,
         unit_cost: line.unit_cost,
-        vat_rate: line.vat_rate,
+        vat_rate: vatRate,
         discount_type: discountType as any,
         discount_value: discountType ? discountValue : null,
         discount_amount: r3(lineDiscount),
@@ -732,6 +781,7 @@ export async function updatePurchaseInvoice(
           cae: data.cae || null,
           currency: data.currency || 'ARS',
           exchange_rate: data.currency === 'ARS' ? 1 : (data.exchange_rate ?? 1),
+          order_exchange_rate: data.order_exchange_rate && data.order_exchange_rate > 1 ? data.order_exchange_rate : null,
           notes: data.notes || null,
           original_invoice_id: creditNoteOriginalId,
           purchase_order_id: primaryOrderId,
@@ -796,16 +846,9 @@ export async function updatePurchaseInvoice(
 
 export async function confirmPurchaseInvoice(id: string) {
   try {
-    // Traer factura con líneas + relación a línea de OC (para conocer order_id)
     const invoice = await prisma.purchase_invoices.findUnique({
       where: { id },
-      include: {
-        lines: {
-          include: {
-            purchase_order_line: { select: { id: true, order_id: true, quantity: true, invoiced_qty: true } },
-          },
-        },
-      },
+      select: { status: true, voucher_type: true, original_invoice_id: true },
     });
 
     if (!invoice) {
@@ -815,54 +858,11 @@ export async function confirmPurchaseInvoice(id: string) {
       return { error: 'La factura no está en estado borrador' };
     }
 
-    // Derivar todas las OCs afectadas: por vínculo de CABECERA y por LÍNEA.
-    // (Antes solo se miraban las líneas, así una factura ligada solo por cabecera
-    //  no disparaba el recálculo y dejaba la OC en NOT_INVOICED — tsk-478.)
-    const affectedOrderIds = new Set<string>();
-    if (invoice.purchase_order_id) {
-      affectedOrderIds.add(invoice.purchase_order_id);
-    }
-    for (const l of invoice.lines) {
-      if (l.purchase_order_line?.order_id) {
-        affectedOrderIds.add(l.purchase_order_line.order_id);
-      }
-    }
-
-    // Transacción 1: marcar CONFIRMED + incrementar invoiced_qty con CLAMP defensivo
-    const ops: any[] = [
-      prisma.purchase_invoices.update({
-        where: { id, status: 'DRAFT' },
-        data: { status: 'CONFIRMED' },
-      }),
-    ];
-
-    for (const invLine of invoice.lines) {
-      const pol = invLine.purchase_order_line;
-      if (!pol) continue;
-
-      const ordered = Number(pol.quantity);
-      const alreadyInvoiced = Number(pol.invoiced_qty);
-      const pending = Math.max(0, ordered - alreadyInvoiced);
-      const wanted = Number(invLine.quantity);
-      const increment = Math.max(0, Math.min(wanted, pending));
-
-      if (increment < wanted) {
-        console.warn(
-          `[confirmPurchaseInvoice] Clamp applied on PO line ${pol.id}: wanted=${wanted}, pending=${pending}, increment=${increment}`
-        );
-      }
-
-      if (increment > 0) {
-        ops.push(
-          prisma.purchase_order_lines.update({
-            where: { id: pol.id },
-            data: { invoiced_qty: { increment } },
-          })
-        );
-      }
-    }
-
-    await prisma.$transaction(ops);
+    // Marcar CONFIRMED + incrementar invoiced_qty con CLAMP defensivo. Las OCs
+    // afectadas salen del vínculo por CABECERA y por LÍNEA (tsk-478).
+    const { affectedOrderIds } = await prisma.$transaction((tx) =>
+      confirmDraftPurchaseInvoices([id], tx)
+    );
 
     // Recalcular invoicing_status de todas las OCs afectadas (cabecera + líneas)
     // con el criterio unificado (verifica cantidades por línea y montos vs OC).
@@ -917,7 +917,8 @@ export async function getInvoicesForReceiving(supplierId: string) {
     where: {
       company_id: companyId,
       supplier_id: supplierId,
-      status: 'CONFIRMED',
+      // Una factura pagada antes de recibir la mercadería también se puede remitir.
+      status: { in: [...ISSUED_PURCHASE_INVOICE_STATUSES] },
       receiving_status: { in: ['NOT_RECEIVED', 'PARTIALLY_RECEIVED'] },
       voucher_type: {
         in: ['FACTURA_A', 'FACTURA_B', 'FACTURA_C', 'NOTA_DEBITO_A', 'NOTA_DEBITO_B', 'NOTA_DEBITO_C'] as any,

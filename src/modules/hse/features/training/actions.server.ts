@@ -5,7 +5,14 @@ import { prisma } from '@/shared/lib/prisma';
 import { storageServer } from '@/shared/lib/storage-server';
 import { revalidatePath } from 'next/cache';
 import { cookies } from 'next/headers';
+import {
+  INSTRUCTOR_SIGNATURE_MAX_BYTES,
+  isValidInstructorSignatureType,
+  type TrainingInstructor,
+} from './shared/instructors';
 import { validateForClose, validateForPublish, type TrainingRecordData } from './shared/record-fields';
+import { materialPathsSafeToDelete, versionLinks, type VersionNode } from './shared/versioning';
+import { publishTrainingVersion } from './version-actions.server';
 
 type TrainingStatusInput = 'Borrador' | 'Archivado' | 'Publicado' | null;
 
@@ -271,8 +278,26 @@ export const fetchTrainings = async () => {
     // Obtener el total de empleados activos en la empresa
     const totalEmployees = await prisma.employees.count({ where: { company_id, is_active: true } });
 
+    // Versiones (TKT-827): cada tarjeta sabe a qué versión reemplaza y si hay
+    // una nueva en preparación. Las reemplazadas no tienen tarjeta propia: se
+    // consultan desde la pestaña Versiones del detalle.
+    const versionNodes: VersionNode[] = data.map((training: any) => ({
+      id: training.id,
+      version_number: training.version_number ?? 1,
+      previous_version_id: training.previous_version_id ?? null,
+      status: training.status ?? null,
+      closed_at: training.closed_at ?? null,
+      approved: new Set(
+        (training.training_attempts ?? [])
+          .filter((attempt: any) => attempt.passed)
+          .map((attempt: any) => attempt.employee_id)
+      ).size,
+    }));
+
     // Procesar los datos para el formato que espera el componente TrainingSection
-    const formattedTrainings = data.map((training) => {
+    const formattedTrainings = data
+      .filter((training) => !training.superseded_at)
+      .map((training) => {
       // Por defecto, todas las capacitaciones se aplican a todos los empleados
       const totalEmployeesCount = totalEmployees || 0;
 
@@ -317,6 +342,8 @@ export const fetchTrainings = async () => {
         completedCount: Number(completedCount) || 0,
         totalEmployees: Number(totalEmployeesCount) || 0,
         status: training.status || 'draft',
+        version_number: (training.version_number ?? 1) as number,
+        ...versionLinks(versionNodes, training.id),
       };
     });
 
@@ -325,6 +352,40 @@ export const fetchTrainings = async () => {
     console.error('Error inesperado al obtener capacitaciones:', error);
     return [];
   }
+};
+
+/** Versión anterior y versión en preparación de una capacitación (TKT-827). */
+const fetchVersionLinks = async (trainingId: string, company_id: string) => {
+  const training = await prisma.trainings.findFirst({
+    where: { id: trainingId, company_id },
+    select: { id: true, root_training_id: true },
+  });
+  if (!training) return versionLinks([], trainingId);
+
+  const group = training.root_training_id ?? training.id;
+  const versions = await prisma.trainings.findMany({
+    where: { company_id, OR: [{ id: group }, { root_training_id: group }] },
+    select: {
+      id: true,
+      version_number: true,
+      previous_version_id: true,
+      status: true,
+      closed_at: true,
+      training_attempts: { where: { passed: true }, select: { employee_id: true } },
+    },
+  });
+
+  return versionLinks(
+    versions.map((version) => ({
+      id: version.id,
+      version_number: version.version_number,
+      previous_version_id: version.previous_version_id,
+      status: version.status,
+      closed_at: version.closed_at?.toISOString() ?? null,
+      approved: new Set(version.training_attempts.map((attempt) => attempt.employee_id)).size,
+    })),
+    trainingId
+  );
 };
 
 /**
@@ -508,6 +569,11 @@ export const fetchTrainingById = async (id: string) => {
       },
       // Los componentes tipan el estado de forma distinta (con y sin 'Cerrada').
       status: trainingData.status as any,
+      // Versionado (TKT-827).
+      version_number: (trainingData.version_number ?? 1) as number,
+      previous_version_id: (trainingData.previous_version_id ?? null) as string | null,
+      superseded_at: (trainingData.superseded_at ?? null) as string | null,
+      ...(await fetchVersionLinks(trainingData.id, company_id)),
     };
 
     return formattedTraining;
@@ -597,14 +663,26 @@ export const updateTrainingMaterials = async (
     );
 
     // Eliminar los archivos del storage si existen
-    if (existingMaterials.length > 0) {
-      const filePathsToDelete = existingMaterials
-        .map((material) => {
-          // Extraer la ruta del archivo del final de la URL pública
-          const parts = material.file_url.split('training-materials/');
-          return parts.length > 1 ? parts[1] : null;
-        })
-        .filter((path): path is string => path !== null && path.trim() !== ''); // Filtrar nulos y vacíos
+    if (existingMaterials && existingMaterials.length > 0) {
+      // Extraer la ruta del archivo del final de la URL pública
+      const toPath = (url: string) => url.split('training-materials/')[1] ?? '';
+
+      // No se borran los archivos que siguen en la lista nueva ni los que otra
+      // capacitación referencia: las versiones comparten materiales (TKT-827).
+      const keptUrls = new Set((materials ?? []).map((material) => material.url));
+      const candidateUrls: string[] = existingMaterials
+        .map((material: any) => material.file_url as string)
+        .filter((url: string) => Boolean(url) && !keptUrls.has(url));
+      const sharedElsewhere = candidateUrls.length
+        ? await prisma.training_materials.findMany({
+            where: { training_id: { not: trainingId }, file_url: { in: candidateUrls } },
+            select: { file_url: true },
+          })
+        : [];
+      const filePathsToDelete = materialPathsSafeToDelete(
+        candidateUrls.map(toPath),
+        sharedElsewhere.map((material) => toPath(material.file_url))
+      );
 
       if (filePathsToDelete.length > 0) {
         try {
@@ -1098,12 +1176,18 @@ export const updateTraining = async (
   }
 ) => {
   try {
+    // Publicar no se hace acá: va por updateTrainingStatus al final, que valida
+    // el acta y, si es una versión nueva, reemplaza a la anterior (TKT-827).
+    const current = await prisma.trainings.findUnique({ where: { id: trainingId }, select: { status: true } });
+    const publishing = data.status === 'Publicado' && current?.status !== 'Publicado';
+    const status = publishing ? ((current?.status ?? null) as typeof data.status) : data.status;
+
     // Actualizar información básica
-    if (data.title || data.description || data.status) {
+    if (data.title || data.description || status) {
       const basicInfoResult = await updateTrainingBasicInfo(trainingId, {
         title: data.title,
         description: data.description,
-        status: data.status,
+        status,
       });
 
       if (!basicInfoResult.success) {
@@ -1135,6 +1219,11 @@ export const updateTraining = async (
       }
     }
 
+    if (publishing) {
+      const publishResult = await updateTrainingStatus(trainingId, 'Publicado');
+      if (!publishResult.success) return publishResult;
+    }
+
     revalidatePath('/dashboard/hse');
     revalidatePath(`/dashboard/hse/detail/${trainingId}`);
 
@@ -1153,6 +1242,16 @@ export const updateTraining = async (
 
 export const updateTrainingStatus = async (trainingId: string, status: 'Borrador' | 'Archivado' | 'Publicado') => {
   try {
+    // Publicar una versión nueva reemplaza a la anterior (TKT-827): es otra
+    // operación, que valida el acta, cierra la anterior y vence sus constancias.
+    if (status === 'Publicado') {
+      const current = await prisma.trainings.findUnique({
+        where: { id: trainingId },
+        select: { previous_version_id: true },
+      });
+      if (current?.previous_version_id) return publishTrainingVersion(trainingId);
+    }
+
     // Publicar exige los datos del acta cargados (tsk-540). La validación vive
     // acá y no solo en el diálogo porque también se publica desde el listado.
     if (status === 'Publicado') {
@@ -1169,7 +1268,17 @@ export const updateTrainingStatus = async (trainingId: string, status: 'Borrador
       }
     }
 
-    await prisma.trainings.updateMany({ where: { id: trainingId }, data: { status } });
+    const { count } = await prisma.trainings.updateMany({
+      where: { id: trainingId },
+      data: status === 'Publicado' ? { status, published_at: new Date() } : { status },
+    });
+    const updated = count > 0 ? [{ id: trainingId }] : [];
+
+    // Un update que no matchea filas (o que RLS filtra) no devuelve error:
+    // sin esto se informaba éxito con el estado sin cambiar (TKT-826).
+    if (!updated?.length) {
+      return { success: false, error: 'No se pudo actualizar el estado de la capacitación' };
+    }
 
     revalidatePath('/dashboard/hse');
     revalidatePath(`/dashboard/hse/detail/${trainingId}`);
@@ -1196,14 +1305,36 @@ export const deleteTraining = async (trainingId: string) => {
       return { success: false, error: 'Error al eliminar materiales de la capacitación' };
     }
 
-    const documentsUrl = materials
-      .map((material) => material.file_url?.split('training-materials/')[1])
-      .filter((path): path is string => Boolean(path));
+    const ownUrls: string[] = materials
+      .map((material: any) => material.file_url)
+      .filter((url: string | null): url is string => Boolean(url));
+    // Una versión en preparación comparte archivos con la anterior (TKT-827):
+    // solo se borran los que ninguna otra capacitación referencia.
+    const sharedElsewhere = ownUrls.length
+      ? await prisma.training_materials.findMany({
+          where: { training_id: { not: trainingId }, file_url: { in: ownUrls } },
+          select: { file_url: true },
+        })
+      : [];
+    const toPath = (url: string) => url.split('training-materials/')[1] ?? '';
+    const documentsUrl = materialPathsSafeToDelete(
+      ownUrls.map(toPath),
+      sharedElsewhere.map((material) => toPath(material.file_url))
+    ).filter(Boolean);
     // Supabase Storage rechaza un array vacío (body/prefixes must NOT have fewer
     // than 1 items), así que solo intentamos borrar si hay archivos.
     if (documentsUrl.length > 0) {
       await storageServer.remove('training-materials', documentsUrl);
     }
+
+    // Las FKs de preguntas, opciones y etiquetas no tienen ON DELETE CASCADE en
+    // las migraciones. Una versión en borrador las tiene copiadas: sin esto, su
+    // eliminación falla.
+    await prisma.$transaction([
+      prisma.training_question_options.deleteMany({ where: { question: { training_id: trainingId } } }),
+      prisma.training_questions.deleteMany({ where: { training_id: trainingId } }),
+      prisma.training_tag_assignments.deleteMany({ where: { training_id: trainingId } }),
+    ]);
 
     // 5. Finalmente eliminar la capacitación
     try {
@@ -1242,23 +1373,48 @@ const getCompanyId = async () => (await cookies()).get('actualComp')?.value ?? n
  * Capacitadores de la empresa. Antes el capacitador era una imagen pegada en el
  * Word; el cliente anticipó que puede cambiar, así que es un catálogo.
  */
-export const fetchTrainingInstructors = async () => {
+export const fetchTrainingInstructors = async (): Promise<TrainingInstructor[]> => {
   const company_id = await getCompanyId();
   if (!company_id) return [];
 
-  return prisma.training_instructors.findMany({
+  const instructors = await prisma.training_instructors.findMany({
     where: { company_id, is_active: true },
     select: { id: true, full_name: true, position: true, license_numbers: true, signature_path: true },
     orderBy: { full_name: 'asc' },
   });
+
+  return Promise.all(instructors.map(toTrainingInstructor));
 };
 
-export const createTrainingInstructor = async (data: {
+type InstructorRow = {
+  id: string;
+  full_name: string;
+  position: string | null;
+  license_numbers: string | null;
+  signature_path: string | null;
+};
+
+const toTrainingInstructor = async ({ signature_path, ...instructor }: InstructorRow): Promise<TrainingInstructor> => ({
+  id: instructor.id,
+  full_name: instructor.full_name,
+  position: instructor.position,
+  license_numbers: instructor.license_numbers,
+  signature_url: signature_path ? await storageServer.getPublicUrl('documents', signature_path) : null,
+});
+
+type InstructorInput = {
   full_name: string;
   position?: string | null;
   license_numbers?: string | null;
-  signature_path?: string | null;
-}) => {
+};
+
+const normalizeInstructorInput = (data: InstructorInput) => ({
+  full_name: data.full_name.trim(),
+  position: data.position?.trim() || null,
+  license_numbers: data.license_numbers?.trim() || null,
+});
+
+export const createTrainingInstructor = async (data: InstructorInput) => {
   try {
     const company_id = await getCompanyId();
     if (!company_id) return { success: false as const, error: 'No se ha seleccionado una empresa' };
@@ -1268,20 +1424,101 @@ export const createTrainingInstructor = async (data: {
     }
 
     const instructor = await prisma.training_instructors.create({
-      data: {
-        company_id,
-        full_name: data.full_name.trim(),
-        position: data.position?.trim() || null,
-        license_numbers: data.license_numbers?.trim() || null,
-        signature_path: data.signature_path || null,
-      },
+      data: { company_id, ...normalizeInstructorInput(data) },
     });
 
     revalidatePath('/dashboard/hse');
-    return { success: true as const, data: instructor };
+    return { success: true as const, data: await toTrainingInstructor(instructor) };
   } catch (error: any) {
     console.error('Error al crear capacitador:', error);
     return { success: false as const, error: `Error al crear el capacitador: ${error.message}` };
+  }
+};
+
+/**
+ * Edita los datos del capacitador. Impacta en todos los registros que se emitan
+ * a partir de ahora, incluidos los de capacitaciones ya cerradas: el PDF se
+ * arma al momento de descargarlo, no se guarda.
+ */
+export const updateTrainingInstructor = async (instructorId: string, data: InstructorInput) => {
+  try {
+    const company_id = await getCompanyId();
+    if (!company_id) return { success: false as const, error: 'No se ha seleccionado una empresa' };
+
+    if (!data.full_name?.trim()) {
+      return { success: false as const, error: 'El nombre del capacitador es obligatorio' };
+    }
+
+    const current = await prisma.training_instructors.findFirst({
+      where: { id: instructorId, company_id },
+      select: { id: true },
+    });
+    if (!current) return { success: false as const, error: 'No se encontró el capacitador' };
+
+    const instructor = await prisma.training_instructors.update({
+      where: { id: instructorId },
+      data: { ...normalizeInstructorInput(data), updated_at: new Date() },
+    });
+
+    revalidatePath('/dashboard/hse');
+    return { success: true as const, data: await toTrainingInstructor(instructor) };
+  } catch (error: any) {
+    console.error('Error al editar capacitador:', error);
+    return { success: false as const, error: `Error al editar el capacitador: ${error.message}` };
+  }
+};
+
+/**
+ * Sube la firma escaneada del capacitador (TKT-900) y la deja asociada.
+ *
+ * Cada carga usa un path nuevo: la URL pública es la misma para siempre si se
+ * pisa el archivo, y el CDN seguiría sirviendo la firma anterior un tiempo.
+ * La firma previa se borra después de actualizar la fila; si ese borrado falla
+ * solo queda un archivo huérfano.
+ */
+export const uploadTrainingInstructorSignature = async (instructorId: string, formData: FormData) => {
+  try {
+    const company_id = await getCompanyId();
+    if (!company_id) return { success: false as const, error: 'No se ha seleccionado una empresa' };
+
+    const file = formData.get('signature');
+    if (!(file instanceof File) || file.size === 0) {
+      return { success: false as const, error: 'No se recibió el archivo de la firma' };
+    }
+    if (!isValidInstructorSignatureType(file.type)) {
+      return { success: false as const, error: 'La firma debe ser una imagen PNG o JPG' };
+    }
+    if (file.size > INSTRUCTOR_SIGNATURE_MAX_BYTES) {
+      return { success: false as const, error: 'La imagen de la firma no puede superar los 900 KB' };
+    }
+
+    const current = await prisma.training_instructors.findFirst({
+      where: { id: instructorId, company_id },
+      select: { signature_path: true },
+    });
+    if (!current) return { success: false as const, error: 'No se encontró el capacitador' };
+
+    const ext = file.type === 'image/png' ? 'png' : 'jpg';
+    const path = `training-signatures/instructors/${company_id}/${instructorId}-${Date.now()}.${ext}`;
+
+    await storageServer.upload('documents', path, file, { contentType: file.type, upsert: false });
+
+    const instructor = await prisma.training_instructors.update({
+      where: { id: instructorId },
+      data: { signature_path: path, updated_at: new Date() },
+    });
+
+    if (current.signature_path) {
+      await storageServer.remove('documents', [current.signature_path]).catch((error) => {
+        console.error('No se pudo borrar la firma anterior del capacitador:', error);
+      });
+    }
+
+    revalidatePath('/dashboard/hse');
+    return { success: true as const, data: await toTrainingInstructor(instructor) };
+  } catch (error: any) {
+    console.error('Error al subir la firma del capacitador:', error);
+    return { success: false as const, error: `Error al subir la firma: ${error.message}` };
   }
 };
 
