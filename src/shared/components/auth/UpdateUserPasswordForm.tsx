@@ -1,5 +1,6 @@
 'use client';
 import { Form, FormControl, FormDescription, FormField, FormItem, FormLabel, FormMessage } from '@/shared/components/ui/form';
+import { updateOwnPassword } from '@/shared/actions/auth';
 import { useAuthData } from '@/shared/hooks/useAuthData';
 import { changePassSchema } from '@/shared/zodSchemas/schemas';
 import { zodResolver } from '@hookform/resolvers/zod';
@@ -14,7 +15,15 @@ import { Button } from '@/shared/components/ui/button';
 import { Input } from '@/shared/components/ui/input';
 import { Toggle } from '@/shared/components/ui/toggle';
 
-export const UpdateUserPasswordForm = () => {
+type UpdateUserPasswordFormProps = {
+  /**
+   * - `reset`: flujo de recuperación por email (página /reset_password/update-user).
+   * - `profile`: usuario logueado cambiando su contraseña desde "Editar perfil".
+   */
+  mode?: 'reset' | 'profile';
+};
+
+export const UpdateUserPasswordForm = ({ mode = 'reset' }: UpdateUserPasswordFormProps) => {
   const { updateUser } = useAuthData();
   const [showPassword, setShowPassword] = useState(false);
   const [showLoader, setShowLoader] = useState(false);
@@ -30,6 +39,18 @@ export const UpdateUserPasswordForm = () => {
 
   const onSubmit = async (values: z.infer<typeof changePassSchema>) => {
     setShowLoader(true);
+
+    if (mode === 'profile') {
+      const { error } = await updateOwnPassword(values);
+      setShowLoader(false);
+      if (error) {
+        toast.error(error);
+        return;
+      }
+      toast.success('Tu contraseña fue actualizada.');
+      form.reset();
+      return;
+    }
 
     toast.promise(
       async () => {

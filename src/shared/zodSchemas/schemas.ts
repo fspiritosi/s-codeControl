@@ -103,6 +103,14 @@ export const changePassSchema = z
     path: ['confirmPassword'],
   });
 
+export const profileNameSchema = z.object({
+  fullname: z
+    .string({ required_error: 'El nombre es requerido' })
+    .trim()
+    .min(2, { message: 'El nombre debe tener al menos 2 caracteres.' })
+    .max(100, { message: 'El nombre debe tener menos de 100 caracteres.' }),
+});
+
 export const companySchema = z.object({
   company_name: z
     .string({ required_error: 'El nombre de la compañía es requerido' })
