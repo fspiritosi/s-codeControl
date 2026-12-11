@@ -1,66 +1,59 @@
 // Storage abstraction layer (client-side)
-// Currently delegates to Supabase Storage.
-// Can be swapped to S3, R2, Vercel Blob, etc. in the future.
+// Habla con /api/storage (RustFS/S3 en el servidor); las URLs públicas se arman con NEXT_PUBLIC_STORAGE_PUBLIC_URL.
 
-import { supabaseBrowser } from '@/shared/lib/supabase/browser'
+import {
+  buildPublicUrl,
+  type ListOptions,
+  type StorageBucket,
+  type StorageObjectInfo,
+  type UploadOptions,
+} from '@/shared/lib/storage/types'
 
-export type StorageBucket =
-  | 'document_files'
-  | 'document_files_expired'
-  | 'documents-hse'
-  | 'repair_images'
-  | 'training-materials'
-  | 'daily_reports'
-  | 'logo'
-  | 'documents'
-  | 'purchase_invoices'
-  | 'purchase_orders'
+export type { StorageBucket, UploadOptions, ListOptions }
 
-export interface UploadOptions {
-  cacheControl?: string
-  upsert?: boolean
-  contentType?: string
-}
-
-export interface ListOptions {
-  search?: string
-  limit?: number
-  offset?: number
-  sortBy?: { column: string; order: string }
+async function api<T>(op: string, bucket: StorageBucket, fields: Record<string, string | Blob> = {}): Promise<T> {
+  const form = new FormData()
+  form.set('op', op)
+  form.set('bucket', bucket)
+  for (const [key, value] of Object.entries(fields)) form.set(key, value)
+  const res = await fetch('/api/storage', { method: 'POST', body: form })
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(body?.error ?? `Storage error ${res.status}`)
+  return body as T
 }
 
 export const storage = {
-  async upload(bucket: StorageBucket, path: string, file: File | Blob, options?: UploadOptions) {
-    const supabase = supabaseBrowser()
-    const { data, error } = await supabase.storage.from(bucket).upload(path, file, options)
-    if (error) throw error
-    return data
+  upload(bucket: StorageBucket, path: string, file: File | Blob, options?: UploadOptions) {
+    return api<{ path: string; id: string; fullPath: string }>('upload', bucket, {
+      path,
+      file,
+      options: JSON.stringify(options ?? {}),
+    })
   },
 
   async download(bucket: StorageBucket, path: string) {
-    const supabase = supabaseBrowser()
-    const { data, error } = await supabase.storage.from(bucket).download(path)
-    if (error) throw error
-    return data
+    const res = await fetch(`/api/storage?bucket=${encodeURIComponent(bucket)}&path=${encodeURIComponent(path)}`)
+    if (!res.ok) throw new Error('Object not found')
+    return res.blob()
   },
 
-  async remove(bucket: StorageBucket, paths: string[]) {
-    const supabase = supabaseBrowser()
-    const { data, error } = await supabase.storage.from(bucket).remove(paths)
-    if (error) throw error
-    return data
+  remove(bucket: StorageBucket, paths: string[]) {
+    return api<{ name: string }[]>('remove', bucket, { paths: JSON.stringify(paths) })
   },
 
   getPublicUrl(bucket: StorageBucket, path: string) {
-    const supabase = supabaseBrowser()
-    const { data } = supabase.storage.from(bucket).getPublicUrl(path)
-    return data.publicUrl
+    return buildPublicUrl(process.env.NEXT_PUBLIC_STORAGE_PUBLIC_URL!, bucket, path)
   },
 
-  async list(bucket: StorageBucket, path?: string, options?: ListOptions) {
-    const supabase = supabaseBrowser()
-    const { data, error } = await supabase.storage.from(bucket).list(path, options)
-    if (error) throw error
-    return data
+  list(bucket: StorageBucket, path?: string, options?: ListOptions) {
+    return api<StorageObjectInfo[]>('list', bucket, {
+      path: path ?? '',
+      options: JSON.stringify(options ?? {}),
+    })
+  },
+
+  async createSignedUrl(bucket: StorageBucket, path: string, expiresInSec = 3600) {
+    const { url } = await api<{ url: string }>('signed-url', bucket, { path, expiresIn: String(expiresInSec) })
+    return url
   },
 }

@@ -5,6 +5,7 @@ import { getActionContext } from '@/shared/lib/server-action-context';
 import { requirePermission } from '@/shared/lib/permissions';
 import { fetchCurrentUser } from '@/shared/actions/auth';
 import { revalidatePath } from 'next/cache';
+import { paidWithDiscount } from '@/shared/lib/purchase-invoice-balance';
 import type { DataTableSearchParams } from '@/shared/components/data-table/types';
 import {
   parseSearchParams,
@@ -353,6 +354,7 @@ export async function getExpenseById(id: string) {
           select: {
             id: true,
             amount: true,
+            discount_amount: true,
             payment_order: {
               select: {
                 id: true,
@@ -371,7 +373,7 @@ export async function getExpenseById(id: string) {
     // Calcular monto pagado (solo items de OPs confirmadas/pagadas)
     const paidAmount = expense.payment_order_items
       .filter((item) => item.payment_order.status === 'CONFIRMED')
-      .reduce((sum, item) => sum + Number(item.amount), 0);
+      .reduce((sum, item) => sum + paidWithDiscount(item), 0);
 
     return {
       ...expense,
@@ -383,6 +385,7 @@ export async function getExpenseById(id: string) {
       payment_order_items: expense.payment_order_items.map((item) => ({
         ...item,
         amount: Number(item.amount),
+        discount_amount: Number(item.discount_amount),
       })),
     };
   } catch (error) {
@@ -611,7 +614,7 @@ export async function getPendingExpenses(supplierId?: string) {
         supplier: { select: { business_name: true } },
         payment_order_items: {
           where: { payment_order: { status: 'CONFIRMED' } },
-          select: { amount: true },
+          select: { amount: true, discount_amount: true },
         },
       },
       orderBy: { date: 'asc' },
@@ -619,7 +622,7 @@ export async function getPendingExpenses(supplierId?: string) {
 
     return expenses.map((expense) => {
       const paidAmount = expense.payment_order_items.reduce(
-        (sum, item) => sum + Number(item.amount),
+        (sum, item) => sum + paidWithDiscount(item),
         0,
       );
       const total = Number(expense.amount);

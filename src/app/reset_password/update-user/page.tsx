@@ -4,6 +4,7 @@ import RenderBanner from '@/shared/components/auth/RenderBanner';
 import { CardDescription, CardTitle } from '@/shared/components/ui/card';
 import Image from 'next/image';
 import Link from 'next/link';
+import { Suspense } from 'react';
 export default function UpdateUserPassword() {
   return (
     <section className="min-h-screen overflow-hidden bg-white dark:bg-transparent">
@@ -12,7 +13,7 @@ export default function UpdateUserPassword() {
         <div className="lg:p-8 relative z-50   md:p-8 pt-7 p-0 flex flex-col justify-center items-center w-full">
           <Link className="relative z-20 lg:hidden items-center font-bold text-2xl flex" href="/">
             <Image
-              src="https://zktcbhhlcksopklpnubj.supabase.co/storage/v1/object/public/logo/24417298440.png"
+              src="/logo-codecontrol.png"
               alt="Logo de codecontrol"
               className="size-12 mr-4"
               width={120}
@@ -29,7 +30,9 @@ export default function UpdateUserPassword() {
               recordar para ti. Asegúrate de que tu contraseña tenga al menos 6 caracteres, incluya una combinación de
               letras mayúsculas, minúsculas, números o símbolos.
             </CardDescription>
-            <UpdateUserPasswordForm />
+            <Suspense>
+              <UpdateUserPasswordForm />
+            </Suspense>
           </div>
         </div>
       </div>
