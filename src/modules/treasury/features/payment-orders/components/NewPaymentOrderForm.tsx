@@ -1183,6 +1183,9 @@ export function NewPaymentOrderForm({
               ? parseFloat(i.rate_override)
               : null,
           discount_pct: parseFloat(i.discount_pct) || 0,
+          // Saldo sobre el que se aplicó el descuento: con él el servidor guarda
+          // cuánto condonó y la factura queda cancelada (TKT-905).
+          base_amount: parseFloat(i.base_amount) || null,
           is_on_account: i.is_on_account,
         })),
         payments: effectivePayments.map((p) => ({

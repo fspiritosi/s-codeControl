@@ -1,7 +1,6 @@
 'use server';
 import { prisma } from '@/shared/lib/prisma';
 import { auth } from '@/auth';
-import { supabaseServer } from '@/shared/lib/supabase/server';
 import { getActionContext } from '@/shared/lib/server-action-context';
 import { changePassSchema, profileNameSchema } from '@/shared/zodSchemas/schemas';
 import bcrypt from 'bcryptjs';
@@ -9,22 +8,12 @@ import bcrypt from 'bcryptjs';
 // --- From company/queries.ts ---
 
 export const fetchCurrentUser = async () => {
-  // Try NextAuth first
   const session = await auth();
-  if (session?.user?.profileId) {
-    return {
-      id: session.user.profileId,
-      email: session.user.email,
-    };
-  }
-
-  // Fallback to Supabase auth for legacy sessions
-  const supabase = await supabaseServer();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
-  return user;
+  if (!session?.user?.profileId) return null;
+  return {
+    id: session.user.profileId,
+    email: session.user.email,
+  };
 };
 
 export const getCurrentProfile = async () => {
@@ -243,4 +232,14 @@ export const fetchProfileBySupabaseUserId = async (userId: string) => {
     console.error('Error fetching profile by user id:', error);
     return [];
   }
+};
+
+/** Rol de un perfil dentro de una empresa (share_company_users). */
+export const fetchRoleInCompany = async (companyId: string, profileId: string) => {
+  if (!companyId || !profileId) return null;
+  const row = await prisma.share_company_users.findFirst({
+    where: { company_id: companyId, profile_id: profileId },
+    select: { role: true },
+  });
+  return row?.role ?? null;
 };

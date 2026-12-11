@@ -1,68 +1,38 @@
-// Storage abstraction layer (server-side)
-// Currently delegates to Supabase Storage via the server client.
-// Can be swapped to S3, R2, Vercel Blob, etc. in the future.
+// Storage abstraction layer (server-side) sobre RustFS/S3.
 
-import { supabaseServer } from '@/shared/lib/supabase/server'
+import { s3Storage } from '@/shared/lib/storage/s3.server'
+import {
+  buildPublicUrl,
+  type ListOptions,
+  type StorageBucket,
+  type UploadOptions,
+} from '@/shared/lib/storage/types'
 
-export type StorageBucket =
-  | 'document_files'
-  | 'document_files_expired'
-  | 'documents-hse'
-  | 'repair_images'
-  | 'training-materials'
-  | 'daily_reports'
-  | 'logo'
-  | 'documents'
-  | 'purchase_invoices'
-  | 'purchase_orders'
-  | 'sales_invoices'
-  | 'receipts'
-
-export interface UploadOptions {
-  cacheControl?: string
-  upsert?: boolean
-  contentType?: string
-}
-
-export interface ListOptions {
-  search?: string
-  limit?: number
-  offset?: number
-  sortBy?: { column: string; order: string }
-}
+export type { StorageBucket, UploadOptions, ListOptions }
 
 export const storageServer = {
-  async upload(bucket: StorageBucket, path: string, file: File | Blob, options?: UploadOptions) {
-    const supabase = await supabaseServer()
-    const { data, error } = await supabase.storage.from(bucket).upload(path, file, options)
-    if (error) throw error
-    return data
+  upload(bucket: StorageBucket, path: string, file: File | Blob, options?: UploadOptions) {
+    return s3Storage.upload(bucket, path, file, options)
   },
 
   async download(bucket: StorageBucket, path: string) {
-    const supabase = await supabaseServer()
-    const { data, error } = await supabase.storage.from(bucket).download(path)
-    if (error) throw error
-    return data
+    const { body, contentType } = await s3Storage.download(bucket, path)
+    return new Response(body, { headers: { 'content-type': contentType } }).blob()
   },
 
-  async remove(bucket: StorageBucket, paths: string[]) {
-    const supabase = await supabaseServer()
-    const { data, error } = await supabase.storage.from(bucket).remove(paths)
-    if (error) throw error
-    return data
+  remove(bucket: StorageBucket, paths: string[]) {
+    return s3Storage.remove(bucket, paths)
   },
 
   async getPublicUrl(bucket: StorageBucket, path: string) {
-    const supabase = await supabaseServer()
-    const { data } = supabase.storage.from(bucket).getPublicUrl(path)
-    return data.publicUrl
+    return buildPublicUrl(process.env.STORAGE_PUBLIC_URL!, bucket, path)
   },
 
-  async list(bucket: StorageBucket, path?: string, options?: ListOptions) {
-    const supabase = await supabaseServer()
-    const { data, error } = await supabase.storage.from(bucket).list(path, options)
-    if (error) throw error
-    return data
+  list(bucket: StorageBucket, path?: string, options?: ListOptions) {
+    return s3Storage.list(bucket, path, options)
+  },
+
+  createSignedUrl(bucket: StorageBucket, path: string, expiresInSec = 3600) {
+    return s3Storage.createSignedUrl(bucket, path, expiresInSec)
   },
 }

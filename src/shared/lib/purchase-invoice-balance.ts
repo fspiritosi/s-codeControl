@@ -73,6 +73,15 @@ interface PurchaseCoverageInput {
   creditApplied?: number;
 }
 
+/**
+ * Lo que una OP pagada canceló de un comprobante: lo pagado más lo que el
+ * descuento condonó (TKT-905). Recibe un ítem, o el `_sum` de un
+ * aggregate/groupBy de `payment_order_items`, con `amount` y `discount_amount`.
+ */
+export function paidWithDiscount(sum: { amount?: unknown; discount_amount?: unknown }): number {
+  return Number(sum.amount ?? 0) + Number(sum.discount_amount ?? 0);
+}
+
 const coverageOf = (i: PurchaseCoverageInput) => i.paid + i.creditNotes + (i.creditApplied ?? 0);
 
 /**

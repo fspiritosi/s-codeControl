@@ -1,7 +1,7 @@
 import { prisma } from '@/shared/lib/prisma';
 import { getActionContext } from '@/shared/lib/server-action-context';
 import { isActiveUserOwner } from '@/shared/lib/permissions';
-import { recalcInvoicingStatus } from '@/modules/purchasing/shared/recalc-invoicing-status';
+import { recalcInvoicingStatus } from '@/shared/lib/recalc-invoicing-status';
 import { apiSuccess, apiError } from '@/shared/lib/api-response';
 
 /**

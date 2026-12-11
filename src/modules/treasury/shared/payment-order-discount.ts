@@ -81,3 +81,44 @@ export function reconstructBases(
   }
   return bases.map(round2);
 }
+
+/**
+ * Importe que el descuento le condona a cada línea, en su moneda (TKT-905).
+ *
+ * La factura queda cancelada por lo pagado (`amount`) más esto: sin este
+ * término, una factura pagada con 10% de descuento quedaba con ese 10% como
+ * saldo pendiente y en "Pago parcial".
+ *
+ * Toma la base que mandó el formulario si cuadra con el importe (el formulario
+ * la conoce exacta); si falta o no cuadra —ítems viejos, o un cliente que manda
+ * cualquier cosa— la reconstruye desde el importe y el %, igual que al editar
+ * un borrador. Pagos a cuenta y líneas sin descuento: 0.
+ */
+export function discountAmountsByLine(
+  lines: Array<Omit<DiscountLine, 'base'> & { amount: number; base?: number | null }>,
+  creditsTotal: number
+): number[] {
+  const hasDiscount = (l: { discountPct: number; isOnAccount: boolean }) =>
+    !l.isOnAccount && l.discountPct > 0 && l.discountPct < 100;
+  if (!lines.some(hasDiscount)) return lines.map(() => 0);
+
+  // La base informada solo se acepta si, aplicándole el descuento, da el
+  // importe guardado (tolerancia de redondeo). Si no, se reconstruye.
+  const informed = lines.map((l) => (l.base != null && l.base > 0 ? l.base : null));
+  let bases: number[];
+  if (informed.every((b, i) => b !== null || !hasDiscount(lines[i]))) {
+    const candidate = lines.map((l, i) => informed[i] ?? l.amount);
+    const expected = discountedAmounts(
+      lines.map((l, i) => ({ ...l, base: candidate[i] })),
+      creditsTotal
+    );
+    const consistent = lines.every(
+      (l, i) => !hasDiscount(l) || Math.abs((expected[i] ?? l.amount) - l.amount) <= 0.011
+    );
+    bases = consistent ? candidate : reconstructBases(lines, creditsTotal);
+  } else {
+    bases = reconstructBases(lines, creditsTotal);
+  }
+
+  return lines.map((l, i) => (hasDiscount(l) ? Math.max(0, round2(bases[i] - l.amount)) : 0));
+}
