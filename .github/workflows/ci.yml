@@ -1,11 +1,10 @@
 name: CI
 # Chequeo de tipos y lint. Sin tests ni jobs de base a pedido del dueño.
-# GO-LIVE: sumar `main` a las ramas.
 on:
   pull_request:
-    branches: [dev, migracion/dokploy]
+    branches: [dev, main]
   push:
-    branches: [dev, migracion/dokploy]
+    branches: [dev, main]
 
 concurrency:
   group: ci-${{ github.ref }}

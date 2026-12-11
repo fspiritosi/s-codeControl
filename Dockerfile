@@ -9,6 +9,15 @@ WORKDIR /app
 COPY package.json package-lock.json .npmrc ./
 RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts
 
+##### proddeps #####
+# Solo dependencias de producción: incluye el CLI de Prisma (está en
+# dependencies) para correr `migrate deploy` en el entrypoint, sin devDeps.
+FROM node:24-bookworm-slim AS proddeps
+WORKDIR /app
+COPY package.json package-lock.json .npmrc ./
+COPY prisma ./prisma
+RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev --ignore-scripts
+
 ##### build #####
 FROM node:24-bookworm-slim AS build
 WORKDIR /app
@@ -62,6 +71,13 @@ RUN groupadd -g 1001 nodejs && useradd -m -u 1001 -g nodejs nextjs
 COPY --from=build /app/public ./public
 COPY --from=build --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=build --chown=nextjs:nodejs /app/.next/static ./.next/static
+# Prisma: schema + migraciones + config + CLI para `migrate deploy` al arrancar
+# (mismo patrón que Nahuel). El node_modules de proddeps es superset del
+# standalone: trae el CLI sin devDeps y no pisa el cliente generado, que vive
+# en src/generated y ya viene copiado dentro del standalone.
+COPY --from=build --chown=nextjs:nodejs /app/prisma ./prisma
+COPY --from=build --chown=nextjs:nodejs /app/prisma.config.ts ./prisma.config.ts
+COPY --from=proddeps --chown=nextjs:nodejs /app/node_modules ./node_modules
 COPY --from=build --chown=nextjs:nodejs /app/docker/entrypoint.sh ./entrypoint.sh
 RUN chmod +x ./entrypoint.sh
 

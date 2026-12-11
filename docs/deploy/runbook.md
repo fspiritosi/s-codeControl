@@ -18,15 +18,18 @@ push a migracion/dokploy ──► changes (filtro de paths: docs, *.md, .claude
   Si la imagen del commit ya existe (rerun, dispatch), no se reconstruye.
 - El readiness compara el `sha` de `/api/health`, no solo `"ok"` (el contenedor viejo también responde sano).
 - Sin tests ni jobs de base (pedido del dueño). `ci.yml` hace `check-types` y un lint informativo.
-- **No hay migraciones automáticas**: el repo no tiene `prisma/migrations`. La base viene del cutover
-  (ver abajo) y el contenedor solo levanta `node server.js`.
+- **Migraciones automáticas al arrancar** (desde el 2026-12-11): el entrypoint corre
+  `prisma migrate deploy` antes de Next, como en Nahuel/EcoKit. La baseline representa el
+  esquema que vino del cutover y en las bases existentes está marcada aplicada
+  (`migrate resolve --applied`), así que no se re-ejecuta. Los cambios de schema van como
+  migraciones nuevas en `prisma/migrations` (ver «Migraciones» abajo).
 
 | Archivo | Qué hace |
 | --- | --- |
-| `.github/workflows/deploy.yml` | Orquesta: filtro, `verify`, `build`, `deploy`. También `workflow_dispatch` (solo sobre `migracion/dokploy`). |
+| `.github/workflows/deploy.yml` | Orquesta: filtro, `verify`, `build`, `deploy`. También `workflow_dispatch` (solo sobre `main`). |
 | `.github/workflows/_build-image.yml` | Build + push de `:sha-<commit>`, cache en registry, soporte Blacksmith. |
 | `.github/workflows/_deploy.yml` | Retag, webhook, readiness por commit. |
-| `.github/workflows/ci.yml` | `check-types` + lint informativo en push/PR a `dev` y `migracion/dokploy`. |
+| `.github/workflows/ci.yml` | `check-types` + lint informativo en push/PR a `dev` y `main`. |
 | `Dockerfile`, `.dockerignore`, `docker/entrypoint.sh` | `deps` → `build` → `runner` (standalone, usuario no root). |
 | `src/app/api/health/route.ts` | `{"status":"ok","sha":GIT_SHA}`, sin tocar la base. |
 
@@ -115,15 +118,27 @@ correr `prisma migrate deploy` ni `db push` contra esa base.
 
 ## Operación
 
-- **Deploy normal**: push a `migracion/dokploy`. Un push de solo docs no dispara nada.
+- **Deploy normal**: push a `main`. Un push de solo docs no dispara nada.
 - **Redeploy del mismo commit**: Actions → deploy → Run workflow (no reconstruye).
 - **Cambiar una `NEXT_PUBLIC_*`**: cambiar la variable y pushear un commit.
 - **Rollback**: `docker buildx imagetools create -t registry-31-97-42-82.sslip.io/codecontrol:dokploy registry-31-97-42-82.sslip.io/codecontrol:sha-<commit-bueno>` y Redeploy.
 - **Verificar**: `gh run list --workflow deploy.yml` y `curl <DOKPLOY_HEALTH_URL>` comparando `sha` con el commit.
 
+## Migraciones
+
+- La baseline `20261211141437_baseline` es el esquema que vino del cutover (generada con
+  `prisma migrate diff --from-empty --to-schema prisma/schema.prisma --script`). En las bases
+  existentes está marcada aplicada (`prisma migrate resolve --applied 20261211141437_baseline`):
+  no se vuelve a correr.
+- Un cambio de schema se commitea con su migración en `prisma/migrations/<ts>_<nombre>/`
+  (generada con `prisma migrate dev` contra una base local o con `migrate diff` entre el
+  schema anterior y el nuevo). El entrypoint la aplica al arrancar el contenedor.
+- Nunca editar una migración ya desplegada: va una nueva.
+
 ## Go-live
 
-1. En `deploy.yml` y `ci.yml`: cambiar `migracion/dokploy` por `main` (marcado `RAMA DE DEPLOY`, 3 lugares en `deploy.yml`).
-2. Decidir el tag promovido (`:dokploy` o `:main`) y alinear la imagen en Dokploy.
+1. ~~En `deploy.yml` y `ci.yml`: cambiar `migracion/dokploy` por `main`~~ — hecho el 2026-12-11
+   (la rama de migración se integró a `main` y el deploy sale de `main`).
+2. ~~Decidir el tag promovido~~ — se mantiene `:dokploy` (el que tiene la app en Dokploy).
 3. Pasar los Schedules de cron a activos y pausar los de Supabase.
 4. Limpieza del registry: sumar `codecontrol` al Scheduled Task global (proteger digests de `:dokploy`/`:main` y `buildcache`).
