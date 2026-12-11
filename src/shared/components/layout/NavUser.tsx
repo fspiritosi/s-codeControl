@@ -2,6 +2,7 @@
 
 import { logout } from '@/modules/landing/features/auth/actions/login.actions';
 import { updateProfileAvatar as updateProfileAvatarAction } from '@/shared/actions/auth';
+import { UpdateProfileNameForm } from '@/shared/components/auth/UpdateProfileNameForm';
 import { UpdateUserPasswordForm } from '@/shared/components/auth/UpdateUserPasswordForm';
 import { UploadImage } from '@/shared/components/common/UploadImage';
 import { AlertDialogHeader } from '@/shared/components/ui/alert-dialog';
@@ -17,10 +18,11 @@ import {
 } from '@/shared/components/ui/dropdown-menu';
 import { FormControl, FormField, FormItem, FormMessage } from '@/shared/components/ui/form';
 import { Separator } from '@/shared/components/ui/separator';
-import { useLoggedUserStore } from '@/shared/store/loggedUser';
+import { useAuthStore, useLoggedUserStore } from '@/shared/store/loggedUser';
 import { ChevronsUpDown, LogOut, Settings } from 'lucide-react';
 import { useState } from 'react';
 import { FormProvider, useForm } from 'react-hook-form';
+import { toast } from 'sonner';
 
 export function NavUser() {
   const actualCompany = useLoggedUserStore((state) => state.actualCompany);
@@ -49,13 +51,21 @@ export function NavUser() {
     }
   };
 
+  // Refleja en el store los cambios del propio perfil (nombre/avatar) sin recargar.
+  const patchProfileInStore = (patch: { fullname?: string; avatar?: string }) => {
+    const { profile, setProfile } = useAuthStore.getState();
+    if (!profile?.[0]) return;
+    setProfile([{ ...profile[0], ...patch }, ...profile.slice(1)]);
+  };
+
   const updateProfileAvatar = async (imageUrl: string) => {
-    try {
-      const { error } = await updateProfileAvatarAction(user?.id || '', imageUrl);
-      if (error) throw new Error(error);
-    } catch (error) {
+    const { error } = await updateProfileAvatarAction(imageUrl);
+    if (error) {
       console.error('Error al actualizar avatar:', error);
+      toast.error(error);
+      return;
     }
+    patchProfileInStore({ avatar: imageUrl });
   };
 
   return (
@@ -101,12 +111,17 @@ export function NavUser() {
       </DropdownMenu>
 
       <Dialog open={showEditDialog} onOpenChange={setShowEditDialog}>
-        <DialogContent className="sm:max-w-[500px]">
+        <DialogContent className="sm:max-w-[500px] max-h-[90vh] overflow-y-auto">
           <AlertDialogHeader>
             <DialogTitle>Editar perfil</DialogTitle>
-            <DialogDescription>Aqui se haran cambios en tu perfil</DialogDescription>
+            <DialogDescription>Actualizá tu nombre, tu avatar o tu contraseña.</DialogDescription>
           </AlertDialogHeader>
           <div className="grid gap-4 py-4">
+            <UpdateProfileNameForm
+              currentName={fullname}
+              onUpdated={(newName) => patchProfileInStore({ fullname: newName })}
+            />
+            <Separator className="my-4" />
             <div className="w-[300px] flex gap-2">
               <FormProvider {...formMethods}>
                 <FormField
@@ -137,7 +152,7 @@ export function NavUser() {
               </FormProvider>
             </div>
             <Separator className="my-4" />
-            <UpdateUserPasswordForm />
+            <UpdateUserPasswordForm mode="profile" />
           </div>
         </DialogContent>
       </Dialog>
