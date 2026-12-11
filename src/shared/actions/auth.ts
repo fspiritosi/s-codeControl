@@ -3,6 +3,8 @@ import { prisma } from '@/shared/lib/prisma';
 import { auth } from '@/auth';
 import { supabaseServer } from '@/shared/lib/supabase/server';
 import { getActionContext } from '@/shared/lib/server-action-context';
+import { changePassSchema, profileNameSchema } from '@/shared/zodSchemas/schemas';
+import bcrypt from 'bcryptjs';
 
 // --- From company/queries.ts ---
 
@@ -116,16 +118,84 @@ export const insertProfileServer = async (profileData: Record<string, unknown>) 
   }
 };
 
-export const updateProfileAvatar = async (profileId: string, avatarUrl: string) => {
+// --- Edición del propio perfil ---
+// Todas operan sobre el usuario de la sesión (nunca sobre un id que venga del cliente)
+// y devuelven el perfil sin password_hash.
+
+const ownProfileSelect = {
+  id: true,
+  created_at: true,
+  credential_id: true,
+  email: true,
+  avatar: true,
+  fullname: true,
+  role: true,
+  modulos: true,
+} as const;
+
+const getSessionProfileId = async () => {
+  const user = await fetchCurrentUser();
+  return user?.id || null;
+};
+
+export const updateProfileAvatar = async (avatarUrl: string) => {
   try {
+    const profileId = await getSessionProfileId();
+    if (!profileId) return { data: null, error: 'No autenticado' };
+
     const data = await prisma.profile.update({
       where: { id: profileId },
       data: { avatar: avatarUrl },
+      select: ownProfileSelect,
     });
     return { data, error: null };
   } catch (error) {
     console.error('Error updating profile avatar:', error);
-    return { data: null, error: String(error) };
+    return { data: null, error: 'No se pudo actualizar el avatar' };
+  }
+};
+
+export const updateProfileName = async (fullname: string) => {
+  const parsed = profileNameSchema.safeParse({ fullname });
+  if (!parsed.success) {
+    return { data: null, error: parsed.error.issues[0]?.message ?? 'Nombre inválido' };
+  }
+
+  try {
+    const profileId = await getSessionProfileId();
+    if (!profileId) return { data: null, error: 'No autenticado' };
+
+    const data = await prisma.profile.update({
+      where: { id: profileId },
+      data: { fullname: parsed.data.fullname },
+      select: ownProfileSelect,
+    });
+    return { data, error: null };
+  } catch (error) {
+    console.error('Error updating profile name:', error);
+    return { data: null, error: 'No se pudo actualizar el nombre' };
+  }
+};
+
+export const updateOwnPassword = async (values: { password: string; confirmPassword: string }) => {
+  const parsed = changePassSchema.safeParse(values);
+  if (!parsed.success) {
+    return { error: parsed.error.issues[0]?.message ?? 'Contraseña inválida' };
+  }
+
+  try {
+    const profileId = await getSessionProfileId();
+    if (!profileId) return { error: 'No autenticado' };
+
+    const password_hash = await bcrypt.hash(parsed.data.password, 12);
+    await prisma.profile.update({
+      where: { id: profileId },
+      data: { password_hash },
+    });
+    return { error: null };
+  } catch (error) {
+    console.error('Error updating password:', error);
+    return { error: 'No se pudo actualizar la contraseña' };
   }
 };
 
